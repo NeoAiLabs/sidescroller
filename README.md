@@ -26,6 +26,7 @@ Each model receives the prompt in [`sidescroller prompt.txt`](./sidescroller%20p
 | GPT-6 Astra | [`gpt-6-astra.html`](./gpt-6-astra.html) |
 | MiniMax M3.1 Flash Free | [`minimax-m3.1-flash-free.html`](./minimax-m3.1-flash-free.html) |
 | DeepSeek V4.1 Flash Free | [`deepseek-v4.1-flash-free.html`](./deepseek-v4.1-flash-free.html) |
+| Pulse Alpha Free | [`pulse-alpha-free.html`](./pulse-alpha-free.html) |
 
 The repository also includes [`index.html`](./index.html), a separate single-file cyberpunk game titled **NEON RAIN**.
 
