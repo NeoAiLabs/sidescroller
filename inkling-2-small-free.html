@@ -1,0 +1,2071 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Terminal Tide — inkling-2-small-free</title>
+<style>
+  /* ============================================================
+     TERMINAL TIDE — a retro-tech side-scroller
+     Hermes Agent vs. CLAWDIFEX, the disfigured cyber-lobster.
+     Single file. Vanilla JS + Canvas. No external assets.
+     ============================================================ */
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #05060f;          /* deep space fallback */
+    font-family: "Courier New", ui-monospace, monospace;
+  }
+
+  /* The game canvas fills the window; we letterbox internally if needed. */
+  #game {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: crosshair;
+  }
+
+  /* Retro CRT overlay: scanlines + vignette, pure CSS, non-interactive. */
+  #crt {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 10;
+    background:
+      repeating-linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0.00) 0px,
+        rgba(0, 0, 0, 0.00) 2px,
+        rgba(0, 0, 0, 0.14) 3px,
+        rgba(0, 0, 0, 0.14) 4px
+      );
+    mix-blend-mode: multiply;
+  }
+  #crt::after {                    /* soft vignette */
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse at center, transparent 55%, rgba(2, 4, 12, 0.55) 100%);
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="crt"></div>
+
+<script>
+"use strict";
+/* ============================================================
+   TERMINAL TIDE
+   A one-file side-scrolling platformer.
+   Sections:
+     1. Canvas + responsive scaling
+     2. Utility (seeded RNG, clamp, lerp, rounded rects)
+     3. Audio (Web-Audio synthesised SFX, no files)
+     4. World definition (ground segments, pits, platforms,
+        tokens, checkpoints, enemies, decorations)
+     5. Game state + reset
+     6. Input
+     7. Update logic (player, enemies, boss, projectiles,
+        particles, camera)
+     8. Rendering (background layers, world, entities, HUD,
+        screens)
+     9. Main loop
+   ============================================================ */
+
+/* ------------------------------------------------------------
+   1. CANVAS + RESPONSIVE SCALING
+   We render into a fixed virtual vertical resolution (VH) and
+   scale uniformly, so the game looks right on any desktop
+   window size. VW (visible width in world units) is derived.
+   ------------------------------------------------------------ */
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+
+const VH = 540;             // virtual height of the game world
+let VW = 960;               // virtual width (derived from window)
+let cssW = 960, cssH = 540; // CSS pixel size of the canvas
+let dpr = 1;                // device pixel ratio (crisp pixels)
+let scale = 1;              // virtual -> CSS px multiplier
+
+function resize() {
+  dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  cssW = window.innerWidth;
+  cssH = window.innerHeight;
+  cvs.width = Math.floor(cssW * dpr);
+  cvs.height = Math.floor(cssH * dpr);
+  cvs.style.width = cssW + 'px';
+  cvs.style.height = cssH + 'px';
+  scale = cssH / VH;        // fit height; width is whatever fits
+  VW = cssW / scale;        // visible world-units horizontally
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ------------------------------------------------------------
+   2. UTILITY
+   ------------------------------------------------------------ */
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const TAU = Math.PI * 2;
+
+/* Deterministic RNG (mulberry32) so decorations never flicker
+   and the beach-to-server-room transition is stable. */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/* Path helper: rounded rectangle (avoids relying on ctx.roundRect). */
+function rr(x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+/* AABB overlap test used for every collision in the game. */
+function aabb(ax, ay, aw, ah, bx, by, bw, bh) {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+
+/* ------------------------------------------------------------
+   3. AUDIO — Web Audio API synthesised SFX (zero files)
+   ------------------------------------------------------------ */
+let audioCtx = null;
+let muted = false;
+
+function audio() {
+  // Lazily create the context on first user gesture (autoplay policy).
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+    catch (e) { audioCtx = null; }
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+/* One shaped oscillator blip. freq can glide to freqEnd. */
+function blip(freq, freqEnd, dur, type, vol, when) {
+  const a = audio(); if (!a || muted) return;
+  const t0 = a.currentTime + (when || 0);
+  const o = a.createOscillator();
+  const g = a.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t0);
+  if (freqEnd && freqEnd !== freq) o.frequency.exponentialRampToValueAtTime(Math.max(1, freqEnd), t0 + dur);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(a.destination);
+  o.start(t0); o.stop(t0 + dur + 0.02);
+}
+
+/* Noise burst for explosions / hits. */
+function noiseBurst(dur, vol, when) {
+  const a = audio(); if (!a || muted) return;
+  const t0 = a.currentTime + (when || 0);
+  const len = Math.floor(a.sampleRate * dur);
+  const buf = a.createBuffer(1, len, a.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) {
+    data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.2); // decaying noise
+  }
+  const src = a.createBufferSource();
+  src.buffer = buf;
+  const g = a.createGain();
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  const f = a.createBiquadFilter();
+  f.type = 'lowpass'; f.frequency.setValueAtTime(1600, t0);
+  f.frequency.exponentialRampToValueAtTime(120, t0 + dur);
+  src.connect(f).connect(g).connect(a.destination);
+  src.start(t0);
+}
+
+function sfx(name) {
+  if (muted) return;
+  switch (name) {
+    case 'jump':      blip(280, 520, 0.14, 'square', 0.12); break;
+    case 'shoot':     blip(880, 620, 0.07, 'square', 0.09); blip(1320, 990, 0.05, 'sine', 0.06); break;
+    case 'coin':      blip(1180, 1180, 0.06, 'sine', 0.10); blip(1760, 1760, 0.10, 'sine', 0.10, 0.06); break;
+    case 'hit':       blip(200, 90, 0.12, 'sawtooth', 0.14); break;
+    case 'hurt':      blip(160, 60, 0.25, 'sawtooth', 0.18); noiseBurst(0.12, 0.10); break;
+    case 'boom':      noiseBurst(0.7, 0.30); blip(90, 38, 0.7, 'sine', 0.28); break;
+    case 'checkpoint':blip(523, 523, 0.12, 'sine', 0.12); blip(659, 659, 0.12, 'sine', 0.12, 0.10); blip(880, 880, 0.20, 'sine', 0.12, 0.20); break;
+    case 'win':       [523, 659, 784, 1046].forEach((f, i) => blip(f, f, 0.22, 'square', 0.10, i * 0.16)); break;
+    case 'lose':      [392, 311, 233, 155].forEach((f, i) => blip(f, f * 0.9, 0.30, 'sawtooth', 0.10, i * 0.18)); break;
+    case 'glitch':    blip(1400, 200, 0.05, 'square', 0.05); blip(300, 2400, 0.05, 'square', 0.05, 0.06); break;
+    case 'claw':      blip(120, 70, 0.18, 'sawtooth', 0.16); noiseBurst(0.15, 0.12); break;
+    case 'select':    blip(700, 900, 0.08, 'square', 0.10); break;
+  }
+}
+
+/* ------------------------------------------------------------
+   4. WORLD DEFINITION
+   Virtual units: height 540, ground surface at GROUND_Y.
+   The world is one long beach that dissolves into a flooded
+   data-centre shoreline as you travel right.
+   ------------------------------------------------------------ */
+const WORLD_W = 5700;        // total level length in world units
+const GROUND_Y = 420;        // y of the ground surface
+const ARENA_LEFT = 4640;     // boss-gate wall position
+const BOSS_TRIGGER_X = 4720; // crossing this wakes the lobster
+
+/* Ground segments (gaps between them are pits of glowing data-sea). */
+const GROUND_SEGS = [
+  { x: 0,    w: 850 },
+  { x: 980,  w: 800 },
+  { x: 1900, w: 750 },
+  { x: 2770, w: 700 },
+  { x: 3590, w: 900 },
+  { x: 4610, w: 1090 },      // boss arena floor
+];
+
+/* One-way floating platforms (server-crates and neon slabs). */
+const PLATFORMS = [
+  { x: 330,  y: 322, w: 92 },
+  { x: 600,  y: 244, w: 82 },
+  { x: 1120, y: 318, w: 92 },
+  { x: 1420, y: 238, w: 82 },
+  { x: 2050, y: 308, w: 92 },
+  { x: 2320, y: 226, w: 82 },
+  { x: 2900, y: 318, w: 92 },
+  { x: 3140, y: 236, w: 82 },
+  { x: 3120, y: 330, w: 40 },
+  { x: 3750, y: 318, w: 92 },
+  { x: 4050, y: 244, w: 82 },
+  { x: 4230, y: 336, w: 82 },
+];
+
+/* Token layouts. Generated once at load (deterministic). */
+function buildTokens() {
+  const rng = mulberry32(1337);
+  const toks = [];
+  const line = (x1, x2, y, step) => {
+    for (let x = x1; x <= x2; x += step) toks.push({ x, y: y + Math.sin(x * 0.02) * 6, taken: false, phase: rng() * TAU });
+  };
+  const arc = (cx, cy, halfW, peak) => {
+    for (let i = -2; i <= 2; i++) {
+      const t = i / 2;
+      toks.push({ x: cx + t * halfW, y: cy - (1 - t * t) * peak, taken: false, phase: rng() * TAU });
+    }
+  };
+  line(150, 750, 394, 60);          // opening stroll
+  arc(915, 380, 55, 70);            // over pit 1 (jump to grab)
+  line(1060, 1690, 394, 58);
+  arc(1840, 380, 55, 70);           // over pit 2
+  line(1980, 2560, 394, 58);
+  arc(2710, 380, 55, 70);           // over pit 3
+  line(2850, 3390, 394, 58);
+  arc(3531, 380, 55, 70);           // over pit 4
+  line(3660, 4400, 394, 58);
+  arc(4550, 380, 55, 70);           // over pit 5 (arena gate)
+  // Lines above platforms — reward the high road
+  for (const p of PLATFORMS) line(p.x + 6, p.x + p.w - 6, p.y - 26, 34);
+  return toks;
+}
+
+/* Enemy spawn tables (rebuilt on every restart). */
+function buildEnemies() {
+  const e = [];
+  // Corrupted shellfish — patrolling crabs
+  const crabs = [
+    [120, 800], [1010, 1720], [1930, 2600], [2800, 3420], [3620, 4430],
+  ];
+  for (const [a, b] of crabs) {
+    e.push({ type: 'crab', x: (a + b) / 2, y: 0, w: 34, h: 18, dir: 1, min: a, max: b, hp: 2, t: Math.random() * 10, flash: 0, dead: false });
+  }
+  // Rogue terminals — stationary turrets with a grudge
+  for (const x of [1500, 2350, 3260, 4105]) {
+    e.push({ type: 'terminal', x, y: 0, w: 34, h: 44, hp: 3, cooldown: 1 + Math.random(), telegraph: 0, flash: 0, dead: false, t: Math.random() * 10 });
+  }
+  // Floating error bubbles — slow homing drifters
+  for (const x of [700, 1250, 2250, 3050, 3850]) {
+    e.push({ type: 'bubble', x, y: 390, w: 26, h: 26, baseY: 390, hp: 1, t: Math.random() * 10, phase: Math.random() * TAU, flash: 0, dead: false });
+  }
+  return e;
+}
+
+/* Checkpoints (uplink pylons). Respawn points when activated. */
+function buildCheckpoints() {
+  return [
+    { x: 1450, label: 'UPLINK-01 // SPLASH ZONE', active: false },
+    { x: 3350, label: 'UPLINK-02 // COPPER SHOAL', active: false },
+  ];
+}
+
+/* Decorations are precomputed once (seeded) so they are stable. */
+let DECOR = null;
+function buildDecor() {
+  const rng = mulberry32(4242);
+  const stars = [];
+  for (let i = 0; i < 110; i++) stars.push({ x: rng() * 3000, y: rng() * 165, r: rng() * 1.4 + 0.4, tw: rng() * TAU });
+  const clouds = [];
+  for (let i = 0; i < 7; i++) clouds.push({ x: rng() * 5200, y: 40 + rng() * 90, w: 70 + rng() * 90, h: 10 + rng() * 8 });
+  const racks = [];   // far parallax: ruined server monoliths on the dunes
+  for (let i = 0; i < 30; i++) racks.push({ x: rng() * WORLD_W, w: 46 + rng() * 84, h: 60 + rng() * 150, lites: Array.from({ length: 6 }, () => rng()) });
+  const palms = [];   // mid parallax: beach palms, thinning out toward the end
+  for (let i = 0; i < 18; i++) {
+    const x = rng() * 2500;
+    palms.push({ x, h: 46 + rng() * 42, lean: (rng() - 0.5) * 22 });
+  }
+  const billboards = [
+    { x: 1050, text: 'BEACH.EXE',       sub: 'now with sand',      hue: '#00ffd5' },
+    { x: 2150, text: '404: TIDE',       sub: 'not found',          hue: '#ff5ad0' },
+    { x: 3150, text: 'CLAW-COLA',       sub: 'taste the pincer',   hue: '#ffd23c' },
+    { x: 4150, text: 'SYS.BREW v6',     sub: 'compiles crabs',     hue: '#7cffb2' },
+  ];
+  const traces = [];  // circuit traces burned into the ground, tech half only
+  for (let i = 0; i < 46; i++) {
+    const x = 2100 + rng() * (WORLD_W - 2100);
+    const y = GROUND_Y + 16 + rng() * 78;
+    const segs = [{ dx: 0, dy: 0 }];
+    let px = 0, py = 0;
+    for (let s = 0; s < 3; s++) {
+      if (rng() < 0.5) px += (rng() < 0.5 ? -1 : 1) * (26 + rng() * 60);
+      else py += (rng() < 0.5 ? -1 : 1) * (10 + rng() * 18);
+      segs.push({ dx: px, dy: py });
+    }
+    traces.push({ x, y, segs, pad: rng() < 0.6 });
+  }
+  const speckles = []; // sand grains, beach half only
+  for (let i = 0; i < 260; i++) speckles.push({ x: rng() * 2500, y: GROUND_Y + 8 + rng() * 92, r: rng() * 1.6 + 0.5 });
+  return { stars, clouds, racks, palms, billboards, traces, speckles };
+}
+
+/* ------------------------------------------------------------
+   5. GAME STATE + RESET
+   ------------------------------------------------------------ */
+const G = {
+  state: 'start',      // 'start' | 'play' | 'win' | 'gameover'
+  t: 0,                // global animation clock (seconds)
+  runTime: 0,          // seconds spent in the current run
+  camX: 0,
+  shake: 0,
+  score: 0,
+  tokensCollected: 0,
+  bossActive: false,
+  bossDefeated: false,
+  winTimer: -1,        // countdown after boss explodes, then 'win'
+  toast: null,         // { txt, t }
+  best: 0,
+};
+try { G.best = parseInt(localStorage.getItem('terminalTideBest') || '0', 10) || 0; } catch (e) { G.best = 0; }
+
+const P = {
+  x: 80, y: GROUND_Y - 34, w: 22, h: 34,
+  vx: 0, vy: 0,
+  dir: 1,              // 1 = facing right, -1 = facing left
+  hp: 100, maxHp: 100,
+  onGround: false,
+  invuln: 0,           // seconds of post-hit invulnerability
+  shootCd: 0,
+  muzzle: 0,           // muzzle-flash timer
+  walkPhase: 0,
+  coyote: 0,           // coyote-time for forgiving jumps
+  jumpBuf: 0,          // jump input buffer
+};
+
+let enemies = [];
+let tokens = [];
+let checkpoints = [];
+let pShots = [];       // player bolts
+let eShots = [];       // enemy projectiles (glitch bolts + error orbs)
+let particles = [];
+let floaters = [];     // floating score popups
+let respawnX = 80;
+
+const BOSS_MAX_HP = 18;
+const boss = {
+  x: 5160, y: GROUND_Y,
+  hp: BOSS_MAX_HP,
+  volleyT: 2.0,
+  rainT: 3.5,
+  flash: 0,
+  glitchT: 0,
+  clawPhase: 0,
+  active: false,
+  deadT: -1,           // >= 0 while death explosion plays out
+};
+
+/* Rebuild the whole run state from scratch. */
+function initRun() {
+  P.x = 80; P.y = GROUND_Y - P.h; P.vx = 0; P.vy = 0; P.dir = 1;
+  P.hp = P.maxHp; P.invuln = 0; P.shootCd = 0; P.muzzle = 0;
+  P.walkPhase = 0; P.coyote = 0; P.jumpBuf = 0; P.onGround = false;
+  enemies = buildEnemies();
+  tokens = buildTokens();
+  checkpoints = buildCheckpoints();
+  pShots = []; eShots = []; particles = []; floaters = [];
+  respawnX = 80;
+  boss.hp = BOSS_MAX_HP; boss.volleyT = 2.0; boss.rainT = 3.5;
+  boss.flash = 0; boss.glitchT = 0; boss.clawPhase = 0;
+  boss.active = false; boss.deadT = -1;
+  G.runTime = 0; G.camX = 0; G.shake = 0; G.score = 0;
+  G.tokensCollected = 0; G.bossActive = false; G.bossDefeated = false;
+  G.winTimer = -1; G.toast = null;
+}
+
+function startGame() {
+  initRun();
+  G.state = 'play';
+  toast('REACH THE END OF THE SHORE →');
+  sfx('select');
+}
+
+function toast(txt) { G.toast = { txt, t: 3.2 }; }
+
+function addScore(n, x, y, color) {
+  G.score += n;
+  if (x !== undefined) floaters.push({ x, y, txt: '+' + n, color: color || '#ffe95a', t: 1.1 });
+}
+
+function spawnParticles(x, y, n, palette, speed, life, grav) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU;
+    const sp = (0.3 + Math.random() * 0.7) * (speed || 190);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40,
+      t: 0, life: (life || 0.7) * (0.6 + Math.random() * 0.8),
+      color: palette[(Math.random() * palette.length) | 0],
+      size: 1.5 + Math.random() * 3.5, grav: grav === undefined ? 520 : grav,
+    });
+  }
+}
+
+function damagePlayer(n, srcX) {
+  if (P.invuln > 0 || G.state !== 'play') return;
+  P.hp -= n;
+  P.invuln = 1.2;
+  G.shake = Math.min(14, G.shake + 7);
+  // Knockback away from the source
+  if (srcX !== undefined) P.vx = (P.x + P.w / 2 < srcX ? -1 : 1) * 260;
+  P.vy = -180;
+  spawnParticles(P.x + P.w / 2, P.y + P.h / 2, 10, ['#ff5a5a', '#ffd23c', '#ffffff'], 170, 0.5);
+  sfx('hurt');
+  if (P.hp <= 0) {
+    P.hp = 0;
+    G.state = 'gameover';
+    spawnParticles(P.x + P.w / 2, P.y + P.h / 2, 46, ['#ff5a5a', '#ff9d3c', '#ffffff', '#00ffd5'], 320, 1.3);
+    sfx('boom'); sfx('lose');
+    saveBest();
+  }
+}
+
+function saveBest() {
+  if (G.score > G.best) {
+    G.best = G.score;
+    try { localStorage.setItem('terminalTideBest', String(G.best)); } catch (e) { /* private mode */ }
+  }
+}
+
+DECOR = buildDecor();
+initRun();
+
+/* ------------------------------------------------------------
+   6. INPUT
+   ------------------------------------------------------------ */
+const keys = Object.create(null);
+const GAME_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'KeyA', 'KeyD', 'KeyW', 'KeyJ', 'KeyR', 'Enter', 'KeyM'];
+
+function press(code) {
+  if (GAME_KEYS.includes(code)) return true;
+  return code === 'Space';
+}
+
+window.addEventListener('keydown', (e) => {
+  if (press(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  audio(); // unlock audio on any keypress
+
+  if (e.code === 'KeyM') { muted = !muted; toast(muted ? 'SOUND: OFF' : 'SOUND: ON'); return; }
+
+  if (G.state === 'start' && (e.code === 'Enter' || e.code === 'Space')) { startGame(); return; }
+  if ((G.state === 'win' || G.state === 'gameover') && (e.code === 'KeyR' || e.code === 'Enter')) { startGame(); return; }
+
+  if (G.state === 'play' && e.code === 'KeyJ') tryShoot();   // instant tap-fire
+  if (G.state === 'play' && (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW')) P.jumpBuf = 0.12;   // buffered jump
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+/* Mouse click / tap: shoot (or advance menus). */
+cvs.addEventListener('mousedown', () => {
+  audio();
+  if (G.state === 'start') { startGame(); return; }
+  if (G.state === 'win' || G.state === 'gameover') { startGame(); return; }
+  tryShoot();
+});
+
+function tryShoot() {
+  if (G.state !== 'play' || P.shootCd > 0) return;
+  P.shootCd = 0.22;
+  P.muzzle = 0.08;
+  const px = P.x + P.w / 2 + P.dir * 14;
+  const py = P.y + 13;
+  pShots.push({ x: px, y: py, vx: P.dir * 540, vy: 0, t: 0, life: 1.6 });
+  sfx('shoot');
+}
+
+/* ------------------------------------------------------------
+   7. UPDATE
+   ------------------------------------------------------------ */
+const GRAV = 2400;
+const MOVE = 265;
+const JUMP_V = 835;
+
+function groundSegAt(x) {
+  for (const s of GROUND_SEGS) if (x >= s.x && x < s.x + s.w) return s;
+  return null;
+}
+
+function update(dt) {
+  G.t += dt;
+  if (G.toast) { G.toast.t -= dt; if (G.toast.t <= 0) G.toast = null; }
+
+  // Particles & floaters always animate (even on menus behind panels)
+  updateParticles(dt);
+  updateFloaters(dt);
+
+  if (G.state !== 'play') return;
+  G.runTime += dt;
+
+  /* ----- player horizontal movement ----- */
+  let ax = 0;
+  if (keys.ArrowLeft || keys.KeyA) ax -= 1;
+  if (keys.ArrowRight || keys.KeyD) ax += 1;
+  P.vx = ax * MOVE;
+  if (ax !== 0) { P.dir = ax; P.walkPhase += dt * 11; }
+
+  /* ----- jumping: buffer + coyote time ----- */
+  P.coyote = P.onGround ? 0.11 : Math.max(0, P.coyote - dt);
+  P.jumpBuf = Math.max(0, P.jumpBuf - dt);
+  P.vy += GRAV * dt;
+  if (P.jumpBuf > 0 && P.coyote > 0) {
+    P.vy = -JUMP_V;
+    P.onGround = false; P.coyote = 0; P.jumpBuf = 0;
+    spawnParticles(P.x + P.w / 2, P.y + P.h, 6, ['#ffe9a8', '#ffffff'], 90, 0.4, 300);
+    sfx('jump');
+  }
+  // Variable jump height: release jump to cut the arc
+  if (!keys.Space && !keys.ArrowUp && !keys.KeyW && P.vy < -260) P.vy = -260;
+
+  /* ----- integrate + collide with ground segments & platforms ----- */
+  const prevY = P.y;
+  P.x += P.vx * dt;
+  P.y += P.vy * dt;
+
+  // Boss-gate wall: no fleeing once the fight starts
+  if (G.bossActive) P.x = Math.max(P.x, ARENA_LEFT + 6);
+  P.x = clamp(P.x, 8, WORLD_W - P.w - 8);
+
+  P.onGround = false;
+  const feet = P.x + P.w / 2;
+  const seg = groundSegAt(feet);
+  if (seg && P.y + P.h >= GROUND_Y && P.vy >= 0) {
+    P.y = GROUND_Y - P.h; P.vy = 0; P.onGround = true;
+  }
+  // One-way platforms: land only when falling and coming from above
+  if (P.vy >= 0) {
+    for (const p of PLATFORMS) {
+      const overlapX = P.x + P.w > p.x && P.x < p.x + p.w;
+      const wasAbove = prevY + P.h <= p.y + 1;
+      if (overlapX && wasAbove && P.y + P.h >= p.y) {
+        P.y = p.y - P.h; P.vy = 0; P.onGround = true;
+      }
+    }
+  }
+
+  /* ----- pit fall: damage + respawn at checkpoint ----- */
+  if (P.y > VH + 90) {
+    P.hp -= 25;
+    G.shake = Math.min(14, G.shake + 8);
+    spawnParticles(feet, VH - 30, 18, ['#00ffd5', '#0aff9d', '#043'], 240, 0.8, 140);
+    sfx('hurt');
+    if (P.hp <= 0) {
+      P.hp = 0; G.state = 'gameover'; sfx('boom'); sfx('lose'); saveBest();
+    } else {
+      P.x = respawnX; P.y = GROUND_Y - P.h - 4; P.vx = 0; P.vy = 0;
+      P.invuln = 1.6; G.camX = clamp(P.x - VW * 0.38, 0, Math.max(0, WORLD_W - VW));
+      toast('SIGNAL LOST… RESTORED AT UPLINK');
+    }
+  }
+
+  P.invuln = Math.max(0, P.invuln - dt);
+  P.shootCd = Math.max(0, P.shootCd - dt);
+  P.muzzle = Math.max(0, P.muzzle - dt);
+
+  /* ----- shooting ----- */
+  if (keys.KeyJ) tryShoot();
+
+  updateShots(dt);
+  updateEnemies(dt);
+  updateTokens(dt);
+  updateCheckpoints(dt);
+  updateBoss(dt);
+
+  /* ----- camera: follow, clamp, shake ----- */
+  const target = P.x + P.w / 2 - VW * 0.38;
+  let maxCam = WORLD_W - VW;
+  if (G.bossActive) {
+    // Lock the camera to the arena once the gate drops
+    G.camX = clamp(target, ARENA_LEFT - 60, Math.max(ARENA_LEFT - 60, WORLD_W - VW));
+  } else if (maxCam > 0) {
+    G.camX = clamp(target, 0, maxCam);
+  } else {
+    G.camX = 0;
+  }
+  G.shake = Math.max(0, G.shake - dt * 26);
+
+  /* ----- boss trigger ----- */
+  if (!G.bossActive && P.x + P.w / 2 >= BOSS_TRIGGER_X) {
+    G.bossActive = true; boss.active = true;
+    toast('⚠ CLAWDIFEX, THE DISFIGURED LOBSTER ⚠');
+    G.shake = 12;
+    sfx('claw'); sfx('glitch');
+  }
+
+  /* ----- win countdown after the boss blows up ----- */
+  if (G.winTimer > 0) {
+    G.winTimer -= dt;
+    if (Math.random() < dt * 18) {
+      spawnParticles(boss.x + (Math.random() - 0.5) * 160, GROUND_Y - Math.random() * 120, 6,
+        ['#ffd23c', '#ff7a3c', '#ff5ad0', '#00ffd5'], 260, 0.9, 380);
+      if (Math.random() < 0.3) sfx('boom');
+    }
+    if (G.winTimer <= 0) { G.state = 'win'; saveBest(); sfx('win'); }
+  }
+}
+
+function updateParticles(dt) {
+  for (const p of particles) {
+    p.t += dt; p.vy += p.grav * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+  particles = particles.filter(p => p.t < p.life);
+}
+function updateFloaters(dt) {
+  for (const f of floaters) { f.t -= dt; f.y -= 42 * dt; }
+  floaters = floaters.filter(f => f.t > 0);
+}
+
+function updateShots(dt) {
+  // Player bolts
+  for (const s of pShots) { s.t += dt; s.x += s.vx * dt; s.y += s.vy * dt; }
+  pShots = pShots.filter(s => s.t < s.life && s.x > G.camX - 60 && s.x < G.camX + VW + 60);
+
+  // Enemy projectiles
+  for (const s of eShots) {
+    s.t += dt;
+    if (s.grav) s.vy += s.grav * dt;
+    if (s.sine) s.x += Math.sin(s.t * 6 + s.phase) * 40 * dt;
+    s.x += s.vx * dt; s.y += s.vy * dt;
+    // Pop error-orbs on the ground with a harmless sparkle
+    if (s.grav && s.y >= GROUND_Y - 4) {
+      s.dead = true;
+      spawnParticles(s.x, GROUND_Y - 6, 8, ['#ff5ad0', '#b26bff', '#ffffff'], 150, 0.5, 260);
+    }
+  }
+  eShots = eShots.filter(s => !s.dead && s.t < 6 && s.y < VH + 60);
+
+  /* ----- player bolts vs enemies ----- */
+  for (const s of pShots) {
+    if (s.dead) continue;
+    for (const e of enemies) {
+      if (e.dead) continue;
+      const ey = e.type === 'bubble' ? e.y : GROUND_Y - e.h;
+      if (aabb(s.x - 5, s.y - 3, 10, 6, e.x - e.w / 2, ey, e.w, e.h)) {
+        s.dead = true; e.hp -= 1; e.flash = 0.09;
+        spawnParticles(s.x, s.y, 6, ['#00ffd5', '#ffffff'], 140, 0.35);
+        sfx('hit');
+        if (e.hp <= 0) killEnemy(e);
+        break;
+      }
+    }
+    // Bolts vs boss shell
+    if (!s.dead && boss.active && boss.deadT < 0) {
+      const bx = boss.x - 78, by = GROUND_Y - 128, bw = 156, bh = 122;
+      if (aabb(s.x - 5, s.y - 3, 10, 6, bx, by, bw, bh)) {
+        s.dead = true;
+        boss.hp -= 1; boss.flash = 0.09;
+        G.shake = Math.min(10, G.shake + 2);
+        addScore(25, s.x, s.y - 10, '#00ffd5');
+        spawnParticles(s.x, s.y, 8, ['#ffd23c', '#ff7a3c', '#00ffd5'], 180, 0.4);
+        sfx('hit');
+        if (boss.hp <= 0) startBossDeath();
+      }
+    }
+  }
+  pShots = pShots.filter(s => !s.dead);
+
+  /* ----- enemy projectiles vs player ----- */
+  for (const s of eShots) {
+    if (s.dead) continue;
+    if (aabb(s.x - s.r, s.y - s.r, s.r * 2, s.r * 2, P.x, P.y, P.w, P.h)) {
+      s.dead = true;
+      damagePlayer(s.grav ? 14 : 12, s.x);
+    }
+  }
+  eShots = eShots.filter(s => !s.dead);
+}
+
+function killEnemy(e) {
+  e.dead = true;
+  const ey = e.type === 'bubble' ? e.y : GROUND_Y - e.h / 2;
+  if (e.type === 'crab') { addScore(150, e.x, ey - 10, '#ff9d3c'); spawnParticles(e.x, ey, 16, ['#ff5a5a', '#c33dff', '#ffd23c'], 210, 0.7); }
+  else if (e.type === 'terminal') { addScore(250, e.x, ey - 10, '#ff5ad0'); spawnParticles(e.x, ey, 20, ['#ff5ad0', '#00ffd5', '#ffffff'], 230, 0.8); }
+  else { addScore(100, e.x, ey - 10, '#b26bff'); spawnParticles(e.x, ey, 12, ['#ff5ad0', '#ff9de2', '#ffffff'], 180, 0.6); }
+  sfx('hit');
+}
+
+function updateEnemies(dt) {
+  for (const e of enemies) {
+    if (e.dead) continue;
+    e.t += dt;
+    e.flash = Math.max(0, (e.flash || 0) - dt);
+
+    if (e.type === 'crab') {
+      // Patrol back and forth along the shore
+      e.x += e.dir * 74 * dt;
+      if (e.x < e.min) { e.x = e.min; e.dir = 1; }
+      if (e.x > e.max) { e.x = e.max; e.dir = -1; }
+    } else if (e.type === 'terminal') {
+      // Track, telegraph, then fire a glitch bolt at the player
+      const dx = (P.x + P.w / 2) - e.x;
+      const inRange = Math.abs(dx) < 520 && Math.abs(P.y - (GROUND_Y - e.h)) < 160;
+      if (e.telegraph > 0) {
+        e.telegraph -= dt;
+        if (e.telegraph <= 0) {
+          const dir = dx >= 0 ? 1 : -1;
+          eShots.push({ x: e.x + dir * 16, y: GROUND_Y - e.h + 14, vx: dir * 330, vy: 0, r: 6, t: 0, phase: Math.random() * TAU, sine: true });
+          sfx('glitch');
+          e.cooldown = 2.3 + Math.random() * 0.6;
+        }
+      } else {
+        e.cooldown -= dt;
+        if (inRange && e.cooldown <= 0) e.telegraph = 0.5; // glow before firing
+      }
+    } else if (e.type === 'bubble') {
+      // Bob on a sine wave, drift toward the player when close
+      e.y = e.baseY + Math.sin(e.t * 1.7 + e.phase) * 15;
+      const dx = (P.x + P.w / 2) - e.x;
+      if (Math.abs(dx) < 340) e.x += Math.sign(dx) * 26 * dt;
+    }
+
+    // Contact damage
+    const ey = e.type === 'bubble' ? e.y - e.h / 2 : GROUND_Y - e.h;
+    if (aabb(P.x, P.y, P.w, P.h, e.x - e.w / 2, ey, e.w, e.h)) {
+      damagePlayer(e.type === 'bubble' ? 10 : (e.type === 'crab' ? 12 : 15), e.x);
+    }
+  }
+  enemies = enemies.filter(e => !e.dead);
+}
+
+function updateTokens(dt) {
+  for (const tk of tokens) {
+    if (tk.taken) continue;
+    tk.phase += dt * 3;
+    if (Math.abs(P.x + P.w / 2 - tk.x) < 22 && Math.abs(P.y + P.h / 2 - tk.y) < 24) {
+      tk.taken = true;
+      G.tokensCollected++;
+      addScore(50, tk.x, tk.y - 8, '#ffd23c');
+      spawnParticles(tk.x, tk.y, 8, ['#ffd23c', '#fff6a8'], 130, 0.45, 240);
+      sfx('coin');
+    }
+  }
+}
+
+function updateCheckpoints(dt) {
+  for (const c of checkpoints) {
+    if (c.active) continue;
+    if (Math.abs(P.x + P.w / 2 - c.x) < 34) {
+      c.active = true;
+      respawnX = c.x - P.w / 2;
+      P.hp = P.maxHp; // full recharge at the uplink
+      toast('CHECKPOINT // ' + c.label);
+      spawnParticles(c.x, GROUND_Y - 60, 22, ['#00ffd5', '#7cffb2', '#ffffff'], 210, 0.8, 300);
+      sfx('checkpoint');
+    }
+  }
+}
+
+function updateBoss(dt) {
+  if (!boss.active) return;
+
+  /* ----- death sequence ----- */
+  if (boss.deadT >= 0) {
+    boss.deadT += dt;
+    G.winTimer = Math.max(G.winTimer, 0) ; // already set by startBossDeath
+    return;
+  }
+
+  boss.clawPhase += dt * 2.1;
+  boss.flash = Math.max(0, boss.flash - dt);
+  boss.glitchT = Math.max(0, boss.glitchT - dt);
+  if (Math.random() < dt * 2.4) boss.glitchT = 0.16;   // random glitch-slice spasms
+
+  const enraged = boss.hp <= BOSS_MAX_HP * 0.3;
+
+  /* ----- movement: hover-pace toward the player's lane ----- */
+  const px = P.x + P.w / 2;
+  const desired = px + (boss.x >= px ? 230 : -230);
+  const dir = Math.sign(desired - boss.x);
+  if (Math.abs(desired - boss.x) > 14) {
+    boss.x += dir * (enraged ? 150 : 105) * dt;
+  }
+  boss.x = clamp(boss.x, ARENA_LEFT + 120, WORLD_W - 140);
+
+  /* ----- attack 1: twin-claw volley of glitch bolts ----- */
+  boss.volleyT -= dt;
+  if (boss.volleyT <= 0) {
+    const dx = px - boss.x;
+    const baseAng = Math.atan2((P.y + P.h / 2) - (GROUND_Y - 80), Math.abs(dx)) * 0.5 + 0.12;
+    const side = dx >= 0 ? 1 : -1;
+    for (const spread of [-0.22, 0, 0.22]) {
+      const ang = side === 1 ? baseAng + spread : Math.PI - baseAng - spread;
+      const sp = 380;
+      eShots.push({
+        x: boss.x + side * 62, y: GROUND_Y - 84,
+        vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp * 0.9,
+        r: 8, t: 0, phase: Math.random() * TAU, sine: true,
+      });
+    }
+    boss.volleyT = enraged ? 1.15 : 1.8;
+    sfx('claw');
+  }
+
+  /* ----- attack 2: skyfall of glitch bubbles above the player ----- */
+  boss.rainT -= dt;
+  if (boss.rainT <= 0) {
+    for (let i = 0; i < (enraged ? 5 : 4); i++) {
+      const bx = clamp(px + (Math.random() - 0.5) * 320, ARENA_LEFT + 30, WORLD_W - 30);
+      eShots.push({
+        x: bx, y: -30 - Math.random() * 70,
+        vx: (Math.random() - 0.5) * 60, vy: 120,
+        r: 9 + Math.random() * 4, t: 0, phase: Math.random() * TAU,
+        grav: 620, sine: true,
+      });
+    }
+    boss.rainT = enraged ? 3.0 : 4.6;
+    sfx('glitch');
+  }
+
+  /* ----- contact damage ----- */
+  if (aabb(P.x, P.y, P.w, P.h, boss.x - 82, GROUND_Y - 128, 164, 124)) {
+    damagePlayer(30, boss.x);
+  }
+}
+
+function startBossDeath() {
+  boss.hp = 0;
+  boss.deadT = 0;
+  G.bossDefeated = true;
+  G.winTimer = 2.4;                 // explosion montage, then win screen
+  G.shake = 16;
+  addScore(2000, boss.x, GROUND_Y - 150, '#ffd23c');
+  spawnParticles(boss.x, GROUND_Y - 70, 60, ['#ffd23c', '#ff7a3c', '#ff5ad0', '#00ffd5', '#ffffff'], 380, 1.4, 300);
+  sfx('boom'); sfx('claw');
+}
+
+/* ------------------------------------------------------------
+   8. RENDERING
+   ------------------------------------------------------------ */
+
+/* Lerp between two rgb arrays */
+function mixColor(a, b, t) {
+  return 'rgb(' + Math.round(lerp(a[0], b[0], t)) + ',' + Math.round(lerp(a[1], b[1], t)) + ',' + Math.round(lerp(a[2], b[2], t)) + ')';
+}
+
+/* Camera shake offset (decays) */
+function shakeOffset() {
+  if (G.shake <= 0.1) return { x: 0, y: 0 };
+  return { x: (Math.random() - 0.5) * G.shake, y: (Math.random() - 0.5) * G.shake * 0.7 };
+}
+
+/* ================= 8a. BACKGROUND LAYERS ================= */
+function drawBackground() {
+  const cam = G.camX;
+  /* --- sky: gradient + sun + stars (screen space) --- */
+  const sky = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+  sky.addColorStop(0, '#1b1035');
+  sky.addColorStop(0.35, '#3a1d55');
+  sky.addColorStop(0.62, '#7a2d5e');
+  sky.addColorStop(0.85, '#c94b63');
+  sky.addColorStop(1, '#ff9e5e');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, VW, VH);
+
+  // Stars (only in the upper sky, twinkle)
+  for (const s of DECOR.stars) {
+    const sx = s.x - cam * 0.08;
+    if (sx < -2 || sx > VW + 2) continue;
+    const tw = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(G.t * 2.4 + s.tw));
+    ctx.globalAlpha = tw;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(sx, s.y, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+
+  // Sun with retro slats
+  const sunX = VW * 0.68 - cam * 0.05, sunY = 205, sunR = 95;
+  const sunG = ctx.createLinearGradient(0, sunY - sunR, 0, sunY + sunR);
+  sunG.addColorStop(0, '#ffe95a');
+  sunG.addColorStop(0.5, '#ff7a3c');
+  sunG.addColorStop(1, '#ff2e88');
+  ctx.fillStyle = sunG;
+  ctx.beginPath(); ctx.arc(sunX, sunY, sunR, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#3a1d55';
+  for (let i = 0; i < 5; i++) {
+    const yy = sunY + 8 + i * 14;
+    ctx.fillRect(sunX - sunR - 2, yy, sunR * 2 + 4, 3 + i * 1.4);
+  }
+
+  // Clouds
+  ctx.fillStyle = 'rgba(255,180,190,0.35)';
+  for (const c of DECOR.clouds) {
+    const cx = c.x - cam * 0.15;
+    if (cx + c.w < 0 || cx > VW) continue;
+    rr(cx, c.y, c.w, c.h, c.h / 2); ctx.fill();
+    rr(cx + c.w * 0.2, c.y - c.h * 0.6, c.w * 0.55, c.h, c.h / 2); ctx.fill();
+  }
+
+  /* --- far parallax: ruined server-rack monoliths --- */
+  const farOff = cam * 0.25;
+  for (const r of DECOR.racks) {
+    const rx = r.x - farOff;
+    if (rx + r.w < -20 || rx > VW + 20) continue;
+    ctx.fillStyle = '#241636';
+    ctx.fillRect(rx, GROUND_Y - r.h, r.w, r.h);
+    ctx.fillStyle = '#2e1d47';
+    ctx.fillRect(rx, GROUND_Y - r.h, r.w, 6);
+    // blinking lights on the racks
+    for (let i = 0; i < r.lites.length; i++) {
+      const blink = Math.sin(G.t * 3 + r.lites[i] * 20 + r.x) > 0.2;
+      ctx.fillStyle = blink ? (r.lites[i] > 0.6 ? '#0aff9d' : (r.lites[i] > 0.3 ? '#ffd23c' : '#ff5a5a')) : '#3a2a55';
+      ctx.fillRect(rx + 6 + (i % 3) * (r.w - 12) / 2, GROUND_Y - r.h + 14 + Math.floor(i / 3) * 22, 3.5, 3.5);
+    }
+  }
+
+  /* --- sea horizon line behind everything --- */
+  const seaY = GROUND_Y - 34;
+  const seaG = ctx.createLinearGradient(0, seaY - 24, 0, seaY + 40);
+  seaG.addColorStop(0, '#2b1a4e');
+  seaG.addColorStop(0.55, '#123047');
+  seaG.addColorStop(1, '#0b4a54');
+  ctx.fillStyle = seaG;
+  ctx.fillRect(0, seaY - 24, VW, 70);
+  ctx.strokeStyle = 'rgba(0,255,213,0.5)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let x = 0; x <= VW; x += 8) {
+    const y = seaY + Math.sin(x * 0.03 + G.t * 1.6) * 2.5;
+    if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  /* --- mid parallax: palms + billboards --- */
+  const midOff = cam * 0.55;
+  for (const p of DECOR.palms) {
+    const px = p.x - midOff;
+    if (px < -60 || px > VW + 60) continue;
+    const baseY = GROUND_Y;
+    ctx.strokeStyle = '#2a1f3d';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(px, baseY);
+    ctx.quadraticCurveTo(px + p.lean * 0.4, baseY - p.h * 0.6, px + p.lean, baseY - p.h);
+    ctx.stroke();
+    // fronds
+    ctx.lineWidth = 4;
+    const topX = px + p.lean, topY = baseY - p.h;
+    for (let i = -2; i <= 2; i++) {
+      const ang = -Math.PI / 2 + i * 0.52 + Math.sin(G.t * 1.2 + p.x) * 0.03;
+      ctx.beginPath();
+      ctx.moveTo(topX, topY);
+      ctx.quadraticCurveTo(topX + Math.cos(ang) * 26, topY + Math.sin(ang) * 26 - 6, topX + Math.cos(ang) * 40, topY + Math.sin(ang) * 40 + 10);
+      ctx.stroke();
+    }
+  }
+  for (const b of DECOR.billboards) {
+    const bx = b.x - midOff;
+    if (bx < -160 || bx > VW + 160) continue;
+    // pole
+    ctx.fillStyle = '#33244d';
+    ctx.fillRect(bx - 3, GROUND_Y - 96, 6, 96);
+    // panel
+    ctx.save();
+    ctx.shadowColor = b.hue; ctx.shadowBlur = 14;
+    rr(bx - 62, GROUND_Y - 150, 124, 56, 6);
+    ctx.fillStyle = '#120a24'; ctx.fill();
+    ctx.restore();
+    ctx.strokeStyle = b.hue; ctx.lineWidth = 2;
+    rr(bx - 62, GROUND_Y - 150, 124, 56, 6); ctx.stroke();
+    ctx.fillStyle = b.hue;
+    ctx.font = 'bold 17px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(b.text, bx, GROUND_Y - 124);
+    ctx.fillStyle = '#c9b8ff';
+    ctx.font = '9px "Courier New", monospace';
+    ctx.fillText(b.sub, bx, GROUND_Y - 106);
+  }
+}
+
+/* ================= 8b. GROUND + PITS ================= */
+function techFactor(x) {
+  // 0 = pure beach (left), 1 = pure circuit (right)
+  return clamp((x - 2000) / 2600, 0, 1);
+}
+
+function drawGround() {
+  // Sand speckle layer under everything on the left half
+  for (const s of DECOR.speckles) {
+    const sx = s.x - G.camX;
+    if (sx < -2 || sx > VW + 2) continue;
+    ctx.globalAlpha = 0.55 * (1 - techFactor(s.x));
+    ctx.fillStyle = '#caa268';
+    ctx.fillRect(sx, s.y, s.r * 2, s.r);
+  }
+  ctx.globalAlpha = 1;
+
+  for (const seg of GROUND_SEGS) {
+    const sx = seg.x - G.camX;
+    if (sx + seg.w < 0 || sx > VW) continue;
+    const f = techFactor(seg.x + seg.w / 2);
+
+    // Body of the ground: sand → dark circuit board
+    const g = ctx.createLinearGradient(0, GROUND_Y, 0, VH);
+    g.addColorStop(0, mixColor([224, 178, 110], [16, 30, 44], f));
+    g.addColorStop(0.18, mixColor([203, 158, 88], [12, 24, 38], f));
+    g.addColorStop(1, mixColor([160, 118, 60], [4, 10, 20], f));
+    ctx.fillStyle = g;
+    ctx.fillRect(sx, GROUND_Y, seg.w, VH - GROUND_Y + 2);
+
+    // Neon edge line on top
+    ctx.strokeStyle = mixColor([255, 233, 168], [0, 255, 213], f);
+    ctx.lineWidth = 2.5;
+    ctx.shadowColor = f > 0.5 ? '#00ffd5' : 'transparent';
+    ctx.shadowBlur = f * 12;
+    ctx.beginPath(); ctx.moveTo(sx, GROUND_Y + 1.2); ctx.lineTo(sx + seg.w, GROUND_Y + 1.2); ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Circuit traces etched into the ground on the tech half
+    for (const tr of DECOR.traces) {
+      if (tr.x < seg.x || tr.x > seg.x + seg.w) continue;
+      const tf = techFactor(tr.x);
+      if (tf <= 0.08) continue;
+      const tx = tr.x - G.camX;
+      ctx.strokeStyle = 'rgba(0,255,213,' + (0.28 + 0.3 * tf) + ')';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(tx, tr.y);
+      for (const s of tr.segs) ctx.lineTo(tx + s.dx, tr.y + s.dy);
+      ctx.stroke();
+      if (tr.pad) {
+        ctx.fillStyle = 'rgba(0,255,213,0.5)';
+        ctx.beginPath(); ctx.arc(tx + tr.segs[tr.segs.length - 1].dx, tr.y + tr.segs[tr.segs.length - 1].dy, 3, 0, TAU); ctx.fill();
+      }
+    }
+
+    // Occasional sea shells / bottle caps on the beach half
+    for (let i = 0; i < 4; i++) {
+      const px = seg.x + ((i * 173 + seg.x * 0.7) % seg.w);
+      if (techFactor(px) > 0.25) continue;
+      const dx = px - G.camX;
+      ctx.fillStyle = i % 2 ? '#ff8a5a' : '#ffd7a0';
+      ctx.beginPath(); ctx.arc(dx, GROUND_Y + 14 + (i * 29) % 70, 2.4, 0, TAU); ctx.fill();
+    }
+  }
+
+  // Pits: glowing data-sea with animated waves and rising bits
+  for (let i = 0; i < GROUND_SEGS.length - 1; i++) {
+    const pitX = GROUND_SEGS[i].x + GROUND_SEGS[i].w;
+    const pitW = GROUND_SEGS[i + 1].x - pitX;
+    const sx = pitX - G.camX;
+    if (sx + pitW < 0 || sx > VW) continue;
+    const g = ctx.createLinearGradient(0, GROUND_Y, 0, VH);
+    g.addColorStop(0, '#0af0c8');
+    g.addColorStop(0.08, '#0aa89a');
+    g.addColorStop(0.35, '#075a6e');
+    g.addColorStop(1, '#02141f');
+    ctx.fillStyle = g;
+    ctx.fillRect(sx, GROUND_Y, pitW, VH - GROUND_Y + 2);
+    // animated wave lines
+    for (let w = 0; w < 3; w++) {
+      const wy = GROUND_Y + 12 + w * 26;
+      ctx.strokeStyle = 'rgba(160,255,235,' + (0.7 - w * 0.2) + ')';
+      ctx.lineWidth = 2 - w * 0.6;
+      ctx.beginPath();
+      for (let x = 0; x <= pitW; x += 6) {
+        const y = wy + Math.sin(x * 0.09 + G.t * (1.6 + w * 0.5) + w * 2) * 3;
+        if (x === 0) ctx.moveTo(sx + x, y); else ctx.lineTo(sx + x, y);
+      }
+      ctx.stroke();
+    }
+    // rising binary bits
+    ctx.font = '8px "Courier New", monospace';
+    ctx.fillStyle = 'rgba(0,255,190,0.8)';
+    for (let b = 0; b < 5; b++) {
+      const bx = sx + ((b * 37 + i * 61) % pitW);
+      const by = GROUND_Y + 6 + ((G.t * 26 + b * 33 + i * 17) % (VH - GROUND_Y));
+      ctx.fillText(b % 2 ? '1' : '0', bx, VH - (by - GROUND_Y));
+    }
+  }
+
+  // Boss arena gate arch at ARENA_LEFT
+  const gx = ARENA_LEFT + 30 - G.camX;
+  if (gx > -120 && gx < VW + 120) {
+    ctx.save();
+    ctx.strokeStyle = '#ff5a3c';
+    ctx.lineWidth = 5;
+    ctx.shadowColor = '#ff2e2e'; ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.moveTo(gx - 40, GROUND_Y);
+    ctx.lineTo(gx - 40, GROUND_Y - 130);
+    ctx.quadraticCurveTo(gx, GROUND_Y - 168, gx + 40, GROUND_Y - 130);
+    ctx.lineTo(gx + 40, GROUND_Y);
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = '#ffb03a';
+    ctx.font = 'bold 10px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('! DANGER !', gx, GROUND_Y - 148);
+  }
+}
+
+/* ================= 8c. PLATFORMS / TOKENS / CHECKPOINTS ================= */
+function drawPlatforms() {
+  for (const p of PLATFORMS) {
+    const sx = p.x - G.camX;
+    if (sx + p.w < -10 || sx > VW + 10) continue;
+    const f = techFactor(p.x + p.w / 2);
+    // server-crate slab with neon rim
+    const g = ctx.createLinearGradient(0, p.y, 0, p.y + 14);
+    g.addColorStop(0, mixColor([94, 74, 52], [34, 48, 74], f));
+    g.addColorStop(1, mixColor([64, 48, 30], [16, 24, 40], f));
+    ctx.fillStyle = g;
+    rr(sx, p.y, p.w, 14, 4); ctx.fill();
+    ctx.strokeStyle = mixColor([255, 210, 120], [0, 255, 213], f);
+    ctx.lineWidth = 2;
+    ctx.shadowColor = f > 0.5 ? '#00ffd5' : '#ffd23c'; ctx.shadowBlur = 8;
+    rr(sx, p.y, p.w, 14, 4); ctx.stroke();
+    ctx.shadowBlur = 0;
+    // rivet lights
+    for (let i = 1; i < 4; i++) {
+      ctx.fillStyle = (Math.sin(G.t * 4 + p.x + i * 2) > 0) ? '#0aff9d' : '#ff5a5a';
+      ctx.fillRect(sx + (p.w * i) / 4 - 1.5, p.y + 5, 3, 3);
+    }
+  }
+}
+
+function drawTokens() {
+  for (const tk of tokens) {
+    if (tk.taken) continue;
+    const sx = tk.x - G.camX;
+    if (sx < -16 || sx > VW + 16) continue;
+    const bob = Math.sin(G.t * 2.2 + tk.phase) * 3;
+    const spin = Math.cos(G.t * 3.1 + tk.phase);   // squash to fake 3D spin
+    ctx.save();
+    ctx.translate(sx, tk.y + bob);
+    ctx.scale(Math.max(0.22, Math.abs(spin)), 1);
+    ctx.shadowColor = '#ffd23c'; ctx.shadowBlur = 12;
+    const g = ctx.createRadialGradient(0, -2, 1, 0, 0, 11);
+    g.addColorStop(0, '#fff6b0');
+    g.addColorStop(0.55, '#ffd23c');
+    g.addColorStop(1, '#b87a00');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, 10, 0, TAU); ctx.fill();
+    ctx.restore();
+    // glyph
+    ctx.fillStyle = '#7a5200';
+    ctx.font = 'bold 11px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('T', sx, tk.y + bob + 4);
+  }
+}
+
+function drawCheckpoints() {
+  for (const c of checkpoints) {
+    const sx = c.x - G.camX;
+    if (sx < -60 || sx > VW + 60) continue;
+    const base = GROUND_Y;
+    // pylon body
+    ctx.fillStyle = c.active ? '#0e3d3a' : '#2a2a35';
+    ctx.fillRect(sx - 9, base - 74, 18, 74);
+    ctx.fillStyle = c.active ? '#18e0b0' : '#4a4a58';
+    ctx.fillRect(sx - 13, base - 6, 26, 6);
+    // antenna
+    ctx.strokeStyle = c.active ? '#0affd5' : '#55555f';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(sx, base - 74); ctx.lineTo(sx, base - 92); ctx.stroke();
+    // tip light
+    ctx.shadowColor = c.active ? '#00ffd5' : '#ff5a5a'; ctx.shadowBlur = 12;
+    ctx.fillStyle = c.active ? '#00ffd5' : (Math.sin(G.t * 3) > 0 ? '#ff5a5a' : '#7a2a2a');
+    ctx.beginPath(); ctx.arc(sx, base - 94, 3.6, 0, TAU); ctx.fill();
+    ctx.shadowBlur = 0;
+    // screen with heart/cross glyph
+    rr(sx - 6, base - 56, 12, 16, 2);
+    ctx.fillStyle = c.active ? '#04241f' : '#111118'; ctx.fill();
+    ctx.strokeStyle = c.active ? '#0affd5' : '#3f3f4a'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = c.active ? '#0affd5' : '#5f5f6a';
+    ctx.font = 'bold 9px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(c.active ? '+' : '–', sx, base - 44);
+    // label
+    ctx.font = '7px "Courier New", monospace';
+    ctx.fillStyle = c.active ? '#0affd5' : '#8a8a99';
+    ctx.fillText(c.active ? 'UPLINK OK' : 'OFFLINE', sx, base - 20);
+  }
+}
+
+/* ================= 8d. ENEMIES ================= */
+function drawEnemies() {
+  for (const e of enemies) {
+    const sx = e.x - G.camX;
+    if (sx < -70 || sx > VW + 70) continue;
+    const flash = (e.flash || 0) > 0;
+
+    if (e.type === 'crab') {
+      const y = GROUND_Y;
+      const wig = Math.sin(e.t * 10) * 2;
+      // legs
+      ctx.strokeStyle = '#5e1030'; ctx.lineWidth = 2;
+      for (let i = -1; i <= 1; i++) {
+        ctx.beginPath();
+        ctx.moveTo(sx + i * 9, y - 6);
+        ctx.lineTo(sx + i * 12 + wig * (i + 2) * 0.5, y);
+        ctx.stroke();
+      }
+      // shell body — corrupted gradient
+      const g = ctx.createLinearGradient(0, y - 20, 0, y);
+      g.addColorStop(0, flash ? '#ffffff' : '#c03a6b');
+      g.addColorStop(1, flash ? '#ffd7e8' : '#5e1030');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.ellipse(sx, y - 9, 17, 11, 0, Math.PI, 0); ctx.fill();
+      ctx.fillRect(sx - 17, y - 9, 34, 5);
+      // shell glitch stripes
+      ctx.fillStyle = 'rgba(0,255,213,0.75)';
+      ctx.fillRect(sx - 12, y - 13, 9, 2);
+      ctx.fillRect(sx + 2, y - 16, 7, 2);
+      // eyes on stalks (one dead/glitched)
+      ctx.strokeStyle = '#5e1030'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(sx - 6, y - 16); ctx.lineTo(sx - 6, y - 24); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(sx + 6, y - 16); ctx.lineTo(sx + 6, y - 24); ctx.stroke();
+      ctx.fillStyle = '#ff5a5a'; ctx.beginPath(); ctx.arc(sx - 6, y - 25, 2.6, 0, TAU); ctx.fill();
+      ctx.fillStyle = '#00ffd5'; ctx.beginPath(); ctx.arc(sx + 6, y - 25, 2.6, 0, TAU); ctx.fill();
+      // claws
+      ctx.fillStyle = flash ? '#ffffff' : '#ff7a3c';
+      ctx.beginPath(); ctx.arc(sx - 18 * e.dir, y - 8, 4, 0, TAU); ctx.fill();
+
+    } else if (e.type === 'terminal') {
+      const y = GROUND_Y;
+      const tele = e.telegraph > 0;
+      // pole + base
+      ctx.fillStyle = '#3a3a48';
+      ctx.fillRect(sx - 3, y - 22, 6, 22);
+      ctx.fillRect(sx - 12, y - 4, 24, 4);
+      // rogue CRT body
+      const g = ctx.createLinearGradient(0, y - e.h, 0, y - 18);
+      g.addColorStop(0, flash ? '#ffffff' : '#4a3b2a');
+      g.addColorStop(1, flash ? '#dddddd' : '#241a12');
+      ctx.fillStyle = g;
+      rr(sx - 17, y - e.h, 34, 26, 3); ctx.fill();
+      ctx.strokeStyle = tele ? '#ff5a5a' : '#0affd5';
+      ctx.lineWidth = 1.6;
+      if (tele) { ctx.shadowColor = '#ff2e2e'; ctx.shadowBlur = 12; }
+      rr(sx - 17, y - e.h, 34, 26, 3); ctx.stroke();
+      ctx.shadowBlur = 0;
+      // screen with angry face
+      rr(sx - 13, y - e.h + 4, 26, 17, 2);
+      ctx.fillStyle = tele ? '#3a0505' : '#0a1a12'; ctx.fill();
+      ctx.fillStyle = tele ? '#ff5a5a' : '#0aff9d';
+      ctx.font = 'bold 9px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(tele ? '>:(' : '>_', sx, y - e.h + 16);
+      // antenna spark when telegraphing
+      if (tele) {
+        ctx.strokeStyle = '#ffd23c'; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(sx, y - e.h); ctx.lineTo(sx, y - e.h - 8); ctx.stroke();
+        if (Math.sin(G.t * 40) > 0) { ctx.fillStyle = '#fff6a8'; ctx.fillRect(sx - 2, y - e.h - 11, 4, 4); }
+      }
+
+    } else if (e.type === 'bubble') {
+      const wob = 1 + Math.sin(e.t * 6 + e.phase) * 0.12;
+      const grad = ctx.createRadialGradient(sx - 4, e.y - 4, 2, sx, e.y, 17 * wob);
+      grad.addColorStop(0, flash ? '#ffffff' : 'rgba(255,120,220,0.95)');
+      grad.addColorStop(0.6, flash ? '#ffd7f4' : 'rgba(214,58,158,0.75)');
+      grad.addColorStop(1, 'rgba(120,10,80,0.15)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(sx, e.y, 15 * wob, 0, TAU); ctx.fill();
+      ctx.strokeStyle = '#ff5ad0'; ctx.lineWidth = 1.4; ctx.globalAlpha = 0.8;
+      ctx.beginPath(); ctx.arc(sx, e.y, 15 * wob, 0, TAU); ctx.stroke();
+      ctx.globalAlpha = 1;
+      // error glyph
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 9px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('!', sx, e.y + 3.5);
+    }
+  }
+}
+
+/* ================= 8e. PLAYER (tiny hooded terminal explorer) ================= */
+function drawPlayer() {
+  const px = P.x + P.w / 2 - G.camX;
+  const py = P.y + P.h;             // feet anchor
+  const t = G.t;
+
+  // Invulnerability blink
+  if (P.invuln > 0 && Math.floor(t * 14) % 2 === 0) ctx.globalAlpha = 0.35;
+
+  const bob = P.onGround ? Math.sin(P.walkPhase * 2) * 1.4 : 0;
+  const legSwing = P.onGround && (keys.ArrowLeft || keys.ArrowRight || keys.KeyA || keys.KeyD) ? Math.sin(P.walkPhase) * 4 : 0;
+
+  // Cape — flows behind, flutters with walk + time
+  const flutter = Math.sin(t * 9 + P.walkPhase) * 3;
+  ctx.fillStyle = '#123a4d';
+  ctx.beginPath();
+  ctx.moveTo(px - P.dir * 4, py - 27 + bob);
+  ctx.quadraticCurveTo(px - P.dir * (17 + flutter), py - 20 + bob + flutter, px - P.dir * (13 + flutter * 1.6), py - 2 + bob);
+  ctx.quadraticCurveTo(px - P.dir * 6, py - 8 + bob, px - P.dir * 1, py - 14 + bob);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(0,255,213,0.4)'; ctx.lineWidth = 1; ctx.stroke();
+
+  // Legs / boots
+  ctx.fillStyle = '#0d1f2d';
+  ctx.fillRect(px - 7 + legSwing, py - 8, 5, 8);
+  ctx.fillRect(px + 2 - legSwing, py - 8, 5, 8);
+  ctx.fillStyle = '#00ffd5';   // glowing sole tips
+  ctx.fillRect(px - 7 + legSwing, py - 2, 5, 1.6);
+  ctx.fillRect(px + 2 - legSwing, py - 2, 5, 1.6);
+
+  // Robe body
+  const robe = ctx.createLinearGradient(0, py - 26, 0, py - 6);
+  robe.addColorStop(0, '#1d4a63');
+  robe.addColorStop(1, '#0e2434');
+  ctx.fillStyle = robe;
+  ctx.beginPath();
+  ctx.moveTo(px - 8, py - 7);
+  ctx.lineTo(px - 6.4, py - 24 + bob);
+  ctx.quadraticCurveTo(px, py - 29 + bob, px + 6.4, py - 24 + bob);
+  ctx.lineTo(px + 8, py - 7);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(0,255,213,0.55)'; ctx.lineWidth = 1.2; ctx.stroke();
+
+  // Chest glyph — a tiny live prompt
+  ctx.fillStyle = Math.sin(t * 5) > -0.6 ? '#0aff9d' : '#065f36';
+  ctx.font = 'bold 7px "Courier New", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('>_', px, py - 13 + bob);
+
+  // Hood — pointed, shadowed face
+  ctx.fillStyle = '#235a78';
+  ctx.beginPath();
+  ctx.moveTo(px - 8.6, py - 22 + bob);
+  ctx.quadraticCurveTo(px - 9.4, py - 33 + bob, px, py - 35.5 + bob);
+  ctx.quadraticCurveTo(px + 9.4, py - 33 + bob, px + 8.6, py - 22 + bob);
+  // pointed hood tip
+  ctx.quadraticCurveTo(px + P.dir * 3, py - 30 + bob, px - P.dir * 1, py - 37.5 + bob);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#0e2434'; ctx.lineWidth = 1; ctx.stroke();
+
+  // Face shadow
+  ctx.fillStyle = '#03070d';
+  ctx.beginPath(); ctx.ellipse(px, py - 25.5 + bob, 6.1, 5.1, 0, 0, TAU); ctx.fill();
+
+  // Glowing eyes (offset toward facing direction)
+  ctx.save();
+  ctx.shadowColor = '#00ffd5'; ctx.shadowBlur = 7;
+  ctx.fillStyle = '#7dfce9';
+  const ex = P.dir * 1.6;
+  ctx.fillRect(px - 4.2 + ex, py - 27 + bob, 2.6, 1.7);
+  ctx.fillRect(px + 1.6 + ex, py - 27 + bob, 2.6, 1.7);
+  ctx.restore();
+
+  // Arm + prompt-bolt blaster; raised when firing cooldown is fresh
+  const aiming = P.shootCd > 0.1;
+  ctx.strokeStyle = '#1d4a63'; ctx.lineWidth = 3.2;
+  ctx.beginPath();
+  ctx.moveTo(px + P.dir * 5, py - 19 + bob);
+  ctx.lineTo(px + P.dir * (aiming ? 11 : 9), py - (aiming ? 19 : 13) + bob);
+  ctx.stroke();
+  // blaster tip
+  ctx.fillStyle = '#0affd5';
+  ctx.beginPath(); ctx.arc(px + P.dir * (aiming ? 11.5 : 9.5), py - (aiming ? 19 : 13) + bob, 1.8, 0, TAU); ctx.fill();
+
+  // Muzzle flash
+  if (P.muzzle > 0) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = '#fff6a8';
+    const mx = px + P.dir * 15, my = py - 19 + bob;
+    ctx.beginPath();
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * TAU + t * 30;
+      ctx.moveTo(mx, my);
+      ctx.lineTo(mx + Math.cos(a) * 8, my + Math.sin(a) * 8);
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.globalAlpha = 1;
+}
+
+/* ================= 8f. BOSS — CLAWDIFEX, DISFIGURED CYBER-LOBSTER ================= */
+function drawBoss() {
+  if (!boss.active) return;
+  const sx = boss.x - G.camX;
+  const sink = boss.deadT >= 0 ? boss.deadT * 26 : 0;      // collapses into its own shell
+  const fade = boss.deadT >= 0 ? Math.max(0, 1 - boss.deadT / 2.3) : 1;
+  const base = GROUND_Y + sink;
+  const t = G.t;
+  const facing = (P.x + P.w / 2) < boss.x ? 1 : -1;        // boss mirrors to face player
+  const enraged = boss.hp <= BOSS_MAX_HP * 0.3;
+
+  ctx.save();
+  ctx.translate(sx, base);
+  ctx.scale(facing, 1);
+  ctx.globalAlpha = fade;
+
+  /* --- tail: three armored segments fan out behind --- */
+  const tailSegs = [ { x: 66, y: -34, rx: 26, ry: 15 }, { x: 96, y: -30, rx: 19, ry: 11 }, { x: 120, y: -25, rx: 12, ry: 7.5 } ];
+  for (let i = 0; i < tailSegs.length; i++) {
+    const s = tailSegs[i];
+    const sway = Math.sin(t * 2.2 + i * 0.9) * 3;
+    ctx.fillStyle = ['#8a2a12', '#6e1f0e', '#541708'][i];
+    ctx.beginPath(); ctx.ellipse(s.x, s.y + sway, s.rx, s.ry, 0.15 * i, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#3a0d04'; ctx.lineWidth = 2; ctx.stroke();
+    // tail spikes
+    ctx.fillStyle = '#ffd23c';
+    ctx.beginPath(); ctx.moveTo(s.x, s.y + sway - s.ry); ctx.lineTo(s.x + 4, s.y + sway - s.ry - 7); ctx.lineTo(s.x + 8, s.y + sway - s.ry); ctx.closePath(); ctx.fill();
+  }
+
+  /* --- legs (far side, darker) --- */
+  ctx.strokeStyle = '#571c0c'; ctx.lineWidth = 5;
+  for (let i = 0; i < 3; i++) {
+    const lx = -28 + i * 30;
+    const step = Math.sin(t * 6 + i * 2) * 5;
+    ctx.beginPath(); ctx.moveTo(lx, -18); ctx.lineTo(lx + step, 0); ctx.stroke();
+  }
+
+  /* --- abdomen plates under the shell --- */
+  ctx.fillStyle = '#a83a1a';
+  for (let i = 0; i < 4; i++) {
+    ctx.beginPath(); ctx.ellipse(34 + i * 14, -24, 12, 9, 0, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#4a1408'; ctx.lineWidth = 1.6; ctx.stroke();
+  }
+
+  /* --- main shell / carapace (layered, armored) --- */
+  const shell = ctx.createLinearGradient(0, -96, 0, -20);
+  shell.addColorStop(0, boss.flash > 0 ? '#ffffff' : '#ff6a2a');
+  shell.addColorStop(0.45, boss.flash > 0 ? '#ffe6d8' : '#d63f1e');
+  shell.addColorStop(1, boss.flash > 0 ? '#ffc9b8' : '#7e1f0c');
+  ctx.fillStyle = shell;
+  ctx.beginPath();
+  ctx.moveTo(-72, -34);
+  ctx.quadraticCurveTo(-84, -78, -40, -94);
+  ctx.quadraticCurveTo(0, -106, 44, -92);
+  ctx.quadraticCurveTo(76, -76, 66, -34);
+  ctx.quadraticCurveTo(0, -18, -72, -34);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#3a0d04'; ctx.lineWidth = 3; ctx.stroke();
+
+  // Shell armour ridges (3 plated arcs) + rivets
+  ctx.strokeStyle = 'rgba(58,13,4,0.9)'; ctx.lineWidth = 3.4;
+  for (let i = 0; i < 3; i++) {
+    const ry = -84 + i * 17;
+    ctx.beginPath(); ctx.moveTo(-64 + i * 6, ry); ctx.quadraticCurveTo(0, ry - 14, 58 - i * 6, ry); ctx.stroke();
+  }
+  ctx.fillStyle = '#ffd23c';
+  const rivets = [[-46, -62], [-16, -70], [16, -70], [44, -60], [0, -46]];
+  for (const [rx, ry] of rivets) { ctx.beginPath(); ctx.arc(rx, ry, 2.1, 0, TAU); ctx.fill(); }
+  // Cracked (disfigured) side — jagged seam on the carapace
+  ctx.strokeStyle = '#2a0808'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(18, -100); ctx.lineTo(10, -82); ctx.lineTo(24, -68); ctx.lineTo(12, -50); ctx.lineTo(22, -32);
+  ctx.stroke();
+
+  /* --- mismatched eyestalks --- */
+  const enr = enraged ? 1 : 0;
+  // Left stalk (tall, big angry yellow eye)
+  ctx.strokeStyle = '#571c0c'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(-52, -88); ctx.quadraticCurveTo(-58, -108, -50, -120); ctx.stroke();
+  ctx.save();
+  ctx.shadowColor = enr ? '#ff2e2e' : '#ffd23c'; ctx.shadowBlur = 12 + enr * 10;
+  ctx.fillStyle = enr ? '#ff7a3c' : '#ffd23c';
+  ctx.beginPath(); ctx.ellipse(-49, -125, 9.5, 10.5, 0, 0, TAU); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#120a00';
+  ctx.beginPath(); ctx.ellipse(-49, -125, 2.6, 7.2, 0, 0, TAU); ctx.fill();   // slitted pupil
+  // angry brow plate over big eye
+  ctx.strokeStyle = '#2a0808'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(-58, -136); ctx.lineTo(-40, -131); ctx.stroke();
+
+  // Right stalk (short, small derpy cyan eye)
+  ctx.strokeStyle = '#571c0c'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(-28, -92); ctx.quadraticCurveTo(-24, -104, -30, -110); ctx.stroke();
+  ctx.save();
+  ctx.shadowColor = '#00ffd5'; ctx.shadowBlur = 10;
+  ctx.fillStyle = '#00ffd5';
+  ctx.beginPath(); ctx.ellipse(-31, -113, 5.4, 6, 0, 0, TAU); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#02100e';
+  ctx.beginPath(); ctx.ellipse(-31, -113, 2.1, 3.4, 0, 0, TAU); ctx.fill();
+
+  // Antennae — two wiggly wires with glowing tips
+  ctx.lineWidth = 2;
+  for (const side of [-1, 1]) {
+    const sway = Math.sin(t * 3.1 + side) * 6;
+    ctx.strokeStyle = '#ff8ad0';
+    ctx.beginPath();
+    ctx.moveTo(-58, -96);
+    ctx.quadraticCurveTo(-78, -122 + sway, -96, -128 + sway * 1.6);
+    ctx.stroke();
+    ctx.fillStyle = '#ff5ad0';
+    ctx.shadowColor = '#ff5ad0'; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.arc(-96, -128 + sway * 1.6, 2.4, 0, TAU); ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  /* --- LEFT CLAW (small, derpy, mismatched) --- */
+  ctx.strokeStyle = '#3d2456'; ctx.lineWidth = 6;
+  const lw = Math.sin(t * 2.6) * 4;
+  ctx.beginPath(); ctx.moveTo(-60, -52); ctx.quadraticCurveTo(-78, -46 + lw, -88, -58 + lw); ctx.stroke();
+  ctx.fillStyle = '#b26bff';
+  ctx.beginPath(); ctx.arc(-92, -62 + lw, 8.5, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#e0b3ff';
+  ctx.beginPath(); ctx.arc(-92, -62 + lw, 4.2, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#3d2456';
+  ctx.beginPath(); ctx.arc(-91, -63 + lw, 1.8, 0, TAU); ctx.fill();
+
+  /* --- RIGHT CLAW (GIANT crushing claw) --- */
+  const clawOpen = 0.32 + 0.3 * (0.5 + 0.5 * Math.sin(boss.clawPhase * 2.4));   // opens & snaps
+  // upper arm
+  ctx.strokeStyle = '#6e1f0e'; ctx.lineWidth = 11;
+  ctx.beginPath(); ctx.moveTo(-58, -46); ctx.quadraticCurveTo(-84, -58, -102, -50); ctx.stroke();
+  ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.moveTo(-102, -50); ctx.lineTo(-122, -56); ctx.stroke();
+  // palm
+  const palm = ctx.createLinearGradient(-150, -76, -110, -20);
+  palm.addColorStop(0, enr ? '#ff3a3a' : '#ff8a3c');
+  palm.addColorStop(1, enr ? '#8a0606' : '#a8320e');
+  ctx.fillStyle = palm;
+  ctx.beginPath(); ctx.ellipse(-138, -46, 26, 19, -0.25, 0, TAU); ctx.fill();
+  ctx.strokeStyle = '#3a0d04'; ctx.lineWidth = 2.6; ctx.stroke();
+  // fixed lower pincer
+  ctx.beginPath();
+  ctx.moveTo(-158, -52);
+  ctx.quadraticCurveTo(-178, -50, -184, -34 - clawOpen * 10);
+  ctx.quadraticCurveTo(-166, -36, -156, -38);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  // snappy upper pincer
+  ctx.save();
+  ctx.translate(-156, -56);
+  ctx.rotate(-clawOpen);
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.quadraticCurveTo(-26, -4, -34, -22);
+  ctx.quadraticCurveTo(-10, -16, 4, -10);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  // claw knuckle spikes
+  ctx.fillStyle = '#ffd23c';
+  for (const [kx, ky] of [[-126, -64], [-136, -66], [-146, -62]]) {
+    ctx.beginPath(); ctx.moveTo(kx, ky); ctx.lineTo(kx + 3, ky - 7); ctx.lineTo(kx + 6, ky); ctx.closePath(); ctx.fill();
+  }
+
+  /* --- legs (near side) --- */
+  ctx.strokeStyle = '#7e2a12'; ctx.lineWidth = 6;
+  for (let i = 0; i < 3; i++) {
+    const lx = -34 + i * 30;
+    const step = Math.sin(t * 6 + i * 2 + Math.PI) * 6;
+    ctx.beginPath(); ctx.moveTo(lx, -16); ctx.lineTo(lx + step, 2); ctx.stroke();
+  }
+
+  /* --- glitch slices: the lobster cannot stay in one reality --- */
+  if (boss.glitchT > 0) {
+    ctx.globalAlpha = fade * 0.85;
+    for (let i = 0; i < 4; i++) {
+      const gy = -96 + Math.random() * 78;
+      const gw = 30 + Math.random() * 80;
+      const gx = -90 + Math.random() * 70;
+      ctx.fillStyle = ['#00ffd5', '#ff5ad0', '#7df9ff', '#ff2e88'][i];
+      ctx.fillRect(gx + (Math.random() - 0.5) * 14, gy, gw, 2.6 + Math.random() * 3);
+    }
+    ctx.globalAlpha = fade;
+  }
+
+  /* --- damage flash: white sheen over the shell --- */
+  if (boss.flash > 0) {
+    ctx.globalAlpha = fade * clamp(boss.flash / 0.09, 0, 1) * 0.5;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.ellipse(0, -60, 74, 44, 0, 0, TAU); ctx.fill();
+    ctx.globalAlpha = fade;
+  }
+
+  /* --- enraged aura --- */
+  if (enraged) {
+    ctx.globalAlpha = fade * (0.25 + 0.2 * Math.sin(t * 8));
+    const aura = ctx.createRadialGradient(0, -60, 20, 0, -60, 120);
+    aura.addColorStop(0, 'rgba(255,60,30,0.6)');
+    aura.addColorStop(1, 'rgba(255,60,30,0)');
+    ctx.fillStyle = aura;
+    ctx.fillRect(-130, -180, 260, 200);
+    ctx.globalAlpha = fade;
+  }
+
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+/* ================= 8g. PROJECTILES + PARTICLES + FLOATERS ================= */
+function drawShots() {
+  // Player bolts — chevron-shaped prompt bolts
+  for (const s of pShots) {
+    const sx = s.x - G.camX;
+    ctx.save();
+    ctx.translate(sx, s.y);
+    if (s.vx < 0) ctx.scale(-1, 1);
+    ctx.shadowColor = '#00ffd5'; ctx.shadowBlur = 10;
+    ctx.strokeStyle = '#aafff0'; ctx.lineWidth = 2.6;
+    ctx.beginPath(); ctx.moveTo(-4, -4); ctx.lineTo(3, 0); ctx.lineTo(-4, 4); ctx.stroke();
+    ctx.strokeStyle = '#00ffd5'; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(-9, -3); ctx.lineTo(-4, 0); ctx.lineTo(-9, 3); ctx.stroke();
+    ctx.restore();
+  }
+  // Enemy projectiles — glowing glitch orbs / falling glitch bubbles
+  for (const s of eShots) {
+    const sx = s.x - G.camX;
+    if (sx < -30 || sx > VW + 30) continue;
+    const pulse = 1 + Math.sin(s.t * 9 + s.phase) * 0.18;
+    ctx.save();
+    ctx.shadowColor = s.grav ? '#ff5ad0' : '#ff2e88'; ctx.shadowBlur = 12;
+    const g = ctx.createRadialGradient(sx, s.y, 1, sx, s.y, s.r * pulse);
+    g.addColorStop(0, '#ffd7f4');
+    g.addColorStop(0.4, '#ff5ad0');
+    g.addColorStop(1, '#8a0a5a');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(sx, s.y, s.r * pulse, 0, TAU); ctx.fill();
+    ctx.restore();
+    // glitch ticks around the orb
+    ctx.strokeStyle = 'rgba(0,255,213,0.85)'; ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(sx - s.r - 3, s.y - 2); ctx.lineTo(sx - s.r + 1, s.y - 2);
+    ctx.moveTo(sx + s.r + 3, s.y + 2); ctx.lineTo(sx + s.r - 1, s.y + 2);
+    ctx.stroke();
+  }
+}
+
+function drawParticles() {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of particles) {
+    const a = 1 - p.t / p.life;
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - G.camX - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+function drawFloaters() {
+  ctx.font = 'bold 11px "Courier New", monospace';
+  ctx.textAlign = 'center';
+  for (const f of floaters) {
+    ctx.globalAlpha = clamp(f.t / 1.1, 0, 1);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.txt, f.x - G.camX, f.y);
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ================= 8h. HUD ================= */
+function drawHUD() {
+  ctx.save();
+  ctx.textAlign = 'left';
+
+  /* --- HP bar (top-left) --- */
+  const hpPct = P.hp / P.maxHp;
+  rr(12, 10, 176, 40, 6);
+  ctx.fillStyle = 'rgba(6,12,24,0.72)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(0,255,213,0.45)'; ctx.lineWidth = 1.4; ctx.stroke();
+  ctx.fillStyle = '#8af0d0'; ctx.font = 'bold 9px "Courier New", monospace';
+  ctx.fillText('HP', 20, 25);
+  // track
+  rr(44, 16, 132, 11, 3);
+  ctx.fillStyle = '#12202e'; ctx.fill();
+  // fill — hue shifts from red to green with hp
+  if (hpPct > 0) {
+    const hue = hpPct * 130;   // 0 = red, 130 ≈ green
+    ctx.fillStyle = 'hsl(' + hue + ', 95%, 55%)';
+    rr(44, 16, 132 * hpPct, 11, 3); ctx.fill();
+  }
+  ctx.strokeStyle = '#274056'; ctx.lineWidth = 1.2;
+  rr(44, 16, 132, 11, 3); ctx.stroke();
+  ctx.fillStyle = '#eafffb'; ctx.font = 'bold 9px "Courier New", monospace';
+  ctx.fillText(Math.ceil(P.hp) + '/' + P.maxHp, 20, 44);
+
+  /* --- Score (top-left, below HP panel) --- */
+  rr(12, 54, 176, 24, 6);
+  ctx.fillStyle = 'rgba(6,12,24,0.72)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,210,60,0.4)'; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.fillStyle = '#ffd23c'; ctx.font = 'bold 11px "Courier New", monospace';
+  ctx.fillText('SCORE ' + String(G.score).padStart(6, '0'), 20, 70);
+
+  /* --- Tokens (top-right) --- */
+  const totalTokens = tokens.length;
+  rr(VW - 132, 10, 120, 40, 6);
+  ctx.fillStyle = 'rgba(6,12,24,0.72)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,210,60,0.5)'; ctx.lineWidth = 1.4; ctx.stroke();
+  // coin icon
+  ctx.save();
+  ctx.translate(VW - 106, 30);
+  ctx.shadowColor = '#ffd23c'; ctx.shadowBlur = 8;
+  ctx.fillStyle = '#ffd23c';
+  ctx.beginPath(); ctx.arc(0, 0, 9, 0, TAU); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#7a5200'; ctx.font = 'bold 10px "Courier New", monospace'; ctx.textAlign = 'center';
+  ctx.fillText('T', VW - 106, 34);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffd23c'; ctx.font = 'bold 13px "Courier New", monospace';
+  ctx.fillText('x' + G.tokensCollected, VW - 88, 34);
+  ctx.fillStyle = '#a08a4a'; ctx.font = '8px "Courier New", monospace';
+  ctx.fillText('/ ' + totalTokens, VW - 88, 19);
+
+  /* --- Progress bar (top-center): shore → deep cache --- */
+  if (!G.bossActive) {
+    const bw = Math.min(320, VW * 0.34);
+    const bx = VW / 2 - bw / 2;
+    ctx.fillStyle = 'rgba(6,12,24,0.72)';
+    rr(bx - 10, 10, bw + 20, 18, 6); ctx.fill();
+    ctx.strokeStyle = 'rgba(0,255,213,0.35)'; ctx.lineWidth = 1.2; ctx.stroke();
+    const pct = clamp((P.x - 80) / (BOSS_TRIGGER_X - 80), 0, 1);
+    rr(bx, 16, bw, 6, 3); ctx.fillStyle = '#12202e'; ctx.fill();
+    const progG = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    progG.addColorStop(0, '#00ffd5'); progG.addColorStop(0.6, '#7cffb2'); progG.addColorStop(1, '#ff5ad0');
+    rr(bx, 16, bw * pct, 6, 3); ctx.fillStyle = progG; ctx.fill();
+    // runner dot
+    ctx.fillStyle = '#eafffb';
+    ctx.shadowColor = '#00ffd5'; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.arc(bx + bw * pct, 19, 3.6, 0, TAU); ctx.fill();
+    ctx.shadowBlur = 0;
+    // labels
+    ctx.fillStyle = '#8af0d0'; ctx.font = '7px "Courier New", monospace'; ctx.textAlign = 'left';
+    ctx.fillText('SHORE', bx, 34);
+    ctx.textAlign = 'right'; ctx.fillStyle = '#ff8ad0';
+    ctx.fillText('DEEPCACHE', bx + bw, 34);
+  }
+
+  /* --- Boss health bar (bottom-center, only in the fight) --- */
+  if (G.bossActive && boss.deadT < 0) {
+    const bw = Math.min(420, VW * 0.5);
+    const bx = VW / 2 - bw / 2;
+    const by = VH - 34;
+    rr(bx - 12, by - 14, bw + 24, 34, 6);
+    ctx.fillStyle = 'rgba(20,4,14,0.8)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,90,60,0.55)'; ctx.lineWidth = 1.4; ctx.stroke();
+    ctx.fillStyle = '#ffb0a0'; ctx.font = 'bold 8px "Courier New", monospace'; ctx.textAlign = 'center';
+    const enr = boss.hp <= BOSS_MAX_HP * 0.3;
+    ctx.fillText('CLAWDIFEX — ' + (enr ? 'ENRAGED' : 'THE DISFIGURED CYBER-LOBSTER'), VW / 2, by - 3);
+    rr(bx, by + 2, bw, 8, 4); ctx.fillStyle = '#26060e'; ctx.fill();
+    if (boss.hp > 0) {
+      const g = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+      g.addColorStop(0, '#ff2e5e'); g.addColorStop(0.5, '#ff7a3c'); g.addColorStop(1, '#ffd23c');
+      rr(bx, by + 2, bw * (boss.hp / BOSS_MAX_HP), 8, 4); ctx.fillStyle = g; ctx.fill();
+    }
+    ctx.strokeStyle = '#4a1622'; ctx.lineWidth = 1; rr(bx, by + 2, bw, 8, 4); ctx.stroke();
+  }
+
+  /* --- Toast message (center-top) --- */
+  if (G.toast) {
+    const a = clamp(G.toast.t / 0.5, 0, 1);
+    ctx.globalAlpha = a;
+    ctx.font = 'bold 13px "Courier New", monospace';
+    const w = ctx.measureText(G.toast.txt).width + 30;
+    rr(VW / 2 - w / 2, 44, w, 22, 5);
+    ctx.fillStyle = 'rgba(4,20,24,0.85)'; ctx.fill();
+    ctx.strokeStyle = '#00ffd5'; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.fillStyle = '#a8ffe9'; ctx.textAlign = 'center';
+    ctx.fillText(G.toast.txt, VW / 2, 59);
+    ctx.globalAlpha = 1;
+  }
+
+  /* --- Controls reminder (bottom-left, fades after 6s of play) --- */
+  const hintA = clamp(1.6 - G.runTime / 5, 0, 0.85);
+  if (hintA > 0.02 && G.state === 'play') {
+    ctx.globalAlpha = hintA;
+    ctx.fillStyle = '#9adfd0'; ctx.font = '9px "Courier New", monospace'; ctx.textAlign = 'left';
+    ctx.fillText('← → / A D move   ·   SPACE jump   ·   J shoot   ·   M mute', 14, VH - 12);
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+/* ================= 8i. SCREENS ================= */
+function drawStartScreen() {
+  // Self-contained outrun backdrop (independent of the world renderer)
+  const t = G.t;
+  const horizon = 296;
+
+  // Sky gradient
+  const sky = ctx.createLinearGradient(0, 0, 0, horizon + 40);
+  sky.addColorStop(0, '#120a2e');
+  sky.addColorStop(0.3, '#2b1548');
+  sky.addColorStop(0.6, '#571f52');
+  sky.addColorStop(0.85, '#a63a5c');
+  sky.addColorStop(1, '#e86a4e');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, VW, VH);
+
+  // Stars (upper sky, deterministic positions)
+  ctx.fillStyle = '#ffffff';
+  for (let i = 0; i < 70; i++) {
+    const sx = (Math.sin(i * 127.1) * 43758.5453) % 1;
+    const px = Math.abs(sx) * VW;
+    const py = Math.abs(Math.sin(i * 311.7) * 125431.7) % (horizon * 0.42);
+    const tw = 0.4 + 0.6 * (0.5 + 0.5 * Math.sin(t * 2.2 + i * 1.7));
+    ctx.globalAlpha = tw;
+    ctx.fillRect(px, py, 1.6, 1.6);
+  }
+  ctx.globalAlpha = 1;
+
+  // Sun dome rising from the horizon, with scrolling slit bars
+  const sunR = Math.min(150, VW * 0.17);
+  const sunG = ctx.createLinearGradient(0, horizon - sunR, 0, horizon);
+  sunG.addColorStop(0, '#ffe95a');
+  sunG.addColorStop(0.55, '#ff7a3c');
+  sunG.addColorStop(1, '#ff2e88');
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, VW, horizon); ctx.clip();
+  ctx.fillStyle = sunG;
+  ctx.beginPath(); ctx.arc(VW / 2, horizon, sunR, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#2b1548';
+  for (let i = 0; i < 5; i++) {
+    const yy = horizon - 14 - i * 12 + ((t * 9) % 12);
+    ctx.fillRect(VW / 2 - sunR, yy, sunR * 2, 2.4 + i * 1.3);
+  }
+  ctx.restore();
+
+  // Neon grid floor
+  ctx.strokeStyle = '#ff2e88';
+  ctx.lineWidth = 2.2;
+  ctx.shadowColor = '#ff2e88'; ctx.shadowBlur = 12;
+  ctx.beginPath(); ctx.moveTo(0, horizon); ctx.lineTo(VW, horizon); ctx.stroke();
+  ctx.shadowBlur = 0;
+  const gridOff = (t * 110) % 54;
+  ctx.strokeStyle = 'rgba(255,94,136,0.8)';
+  ctx.lineWidth = 1.6;
+  for (let i = -9; i <= 9; i++) {
+    ctx.beginPath();
+    ctx.moveTo(VW / 2 + i * 26, horizon);
+    ctx.lineTo(VW / 2 + i * 168, VH + 50);
+    ctx.stroke();
+  }
+  for (let j = 0; j < 10; j++) {
+    const p = ((j * 54 + gridOff) % 540) / 540;
+    const y = horizon + p * p * (VH - horizon + 60);
+    ctx.globalAlpha = 0.2 + p * 0.8;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(VW, y); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // Glitchy title (upper third, clear of the sun)
+  const glitch = Math.sin(t * 13) > 0.92 || Math.sin(t * 7.3 + 1) > 0.96;
+  ctx.textAlign = 'center';
+  const titleY = 92;
+  const titleSize = Math.max(30, Math.min(54, VW * 0.078));
+  ctx.font = 'bold ' + titleSize + 'px "Courier New", monospace';
+  if (glitch) {
+    ctx.globalAlpha = 0.75;
+    ctx.fillStyle = '#ff2e88';
+    ctx.fillText('TERMINAL TIDE', VW / 2 + (Math.random() - 0.5) * 12, titleY + (Math.random() - 0.5) * 5);
+    ctx.fillStyle = '#00ffd5';
+    ctx.fillText('TERMINAL TIDE', VW / 2 + (Math.random() - 0.5) * 12, titleY + (Math.random() - 0.5) * 5);
+    ctx.globalAlpha = 1;
+  }
+  ctx.shadowColor = '#00ffd5'; ctx.shadowBlur = 22;
+  ctx.fillStyle = '#eafffb';
+  ctx.fillText('TERMINAL TIDE', VW / 2, titleY);
+  ctx.shadowBlur = 0;
+
+  ctx.font = 'bold 12px "Courier New", monospace';
+  ctx.fillStyle = '#ffd23c';
+  ctx.fillText('/ /  A  D I G I T A L  S H O R E L I N E  P R O T O C O L  / /', VW / 2, titleY + 22);
+
+  // Story blurb on a dark plate so it stays readable over the sun
+  const bw = Math.min(560, VW - 60);
+  rr(VW / 2 - bw / 2, titleY + 34, bw, 40, 6);
+  ctx.fillStyle = 'rgba(8,8,26,0.72)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,210,60,0.4)'; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.fillStyle = '#d9ccff'; ctx.font = '11px "Courier New", monospace';
+  ctx.fillText('Hermes Agent must cross the corrupted shoreline and decompile', VW / 2, titleY + 51);
+  ctx.fillText('CLAWDIFEX — the disfigured cyber-lobster of the Deepcache.', VW / 2, titleY + 67);
+
+  // Best score
+  if (G.best > 0) {
+    ctx.fillStyle = '#ffd23c';
+    ctx.font = 'bold 11px "Courier New", monospace';
+    ctx.fillText('BEST SCORE: ' + String(G.best).padStart(6, '0'), VW / 2, titleY + 96);
+  }
+
+  // Blinking press-start
+  if (Math.sin(t * 4.2) > -0.35) {
+    ctx.font = 'bold 18px "Courier New", monospace';
+    ctx.shadowColor = '#00ffd5'; ctx.shadowBlur = 14;
+    ctx.fillStyle = '#7dfce9';
+    ctx.fillText('PRESS ENTER OR CLICK TO JACK IN', VW / 2, horizon + 34);
+    ctx.shadowBlur = 0;
+  }
+
+  // Controls card — single centred column, no overlap
+  const cw = Math.min(330, VW - 40);
+  const cx = VW / 2 - cw / 2, cy = horizon + 52;
+  const lines = [
+    ['CONTROLS', '#8af0d0', 'bold 10px'],
+    ['MOVE   ← →  or  A / D', '#eafffb', '11px'],
+    ['JUMP   SPACE  or  W / ↑', '#eafffb', '11px'],
+    ['SHOOT  J  or  LEFT CLICK', '#eafffb', '11px'],
+    ['R  restart     M  mute', '#ff9dc9', '11px'],
+  ];
+  const lineH = 17, padTop = 14, padBottom = 12;
+  const ch = padTop + lines.length * lineH + padBottom - 6;
+  rr(cx, cy, cw, ch, 8);
+  ctx.fillStyle = 'rgba(6,10,26,0.85)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(0,255,213,0.55)'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.textAlign = 'center';
+  let ly = cy + padTop + 4;
+  for (const [txt, col, font] of lines) {
+    ctx.fillStyle = col;
+    ctx.font = font + ' "Courier New", monospace';
+    ctx.fillText(txt, VW / 2, ly);
+    ly += lineH;
+  }
+
+  ctx.fillStyle = '#5a6685'; ctx.font = '8px "Courier New", monospace';
+  ctx.fillText('one file · no mercy · mind the data-sea', VW / 2, VH - 9);
+}
+
+function drawEndPanel(kind) {
+  // dim backdrop
+  ctx.fillStyle = kind === 'win' ? 'rgba(2,18,14,0.78)' : 'rgba(20,2,8,0.8)';
+  ctx.fillRect(0, 0, VW, VH);
+
+  const accent = kind === 'win' ? '#ffd23c' : '#ff5a5a';
+  const title = kind === 'win' ? 'SYSTEM PURGED' : 'CONNECTION LOST';
+  const subtitle = kind === 'win'
+    ? 'The Deepcache is quiet. Somewhere, a lobster dreams of cables.'
+    : 'The tide takes another terminal. The lobster clicks its claws approvingly.';
+
+  // burst of ambient particles behind the panel (win only)
+  const pw = Math.min(460, VW * 0.62), ph = 220;
+  const px = VW / 2 - pw / 2, py = VH / 2 - ph / 2;
+  rr(px, py, pw, ph, 10);
+  ctx.fillStyle = 'rgba(8,14,28,0.94)'; ctx.fill();
+  ctx.strokeStyle = accent; ctx.lineWidth = 2.4;
+  ctx.shadowColor = accent; ctx.shadowBlur = 18;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 44px "Courier New", monospace';
+  ctx.shadowColor = accent; ctx.shadowBlur = 20;
+  ctx.fillStyle = accent;
+  ctx.fillText(title, VW / 2, py + 64);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#c9d4ff'; ctx.font = '10px "Courier New", monospace';
+  ctx.fillText(subtitle, VW / 2, py + 88);
+
+  // Stats block
+  const mins = Math.floor(G.runTime / 60), secs = Math.floor(G.runTime % 60);
+  const rows = [
+    ['TIME', mins + ':' + String(secs).padStart(2, '0')],
+    ['SCORE', String(G.score).padStart(6, '0')],
+    ['TOKENS', G.tokensCollected + ' / ' + tokens.length],
+    ['BEST', String(G.best).padStart(6, '0')],
+  ];
+  ctx.font = '13px "Courier New", monospace';
+  for (let i = 0; i < rows.length; i++) {
+    const ry = py + 116 + i * 19;
+    ctx.textAlign = 'right'; ctx.fillStyle = '#8af0d0';
+    ctx.fillText(rows[i][0], VW / 2 - 12, ry);
+    ctx.textAlign = 'left'; ctx.fillStyle = '#eafffb';
+    ctx.fillText(rows[i][1], VW / 2 + 12, ry);
+  }
+
+  // Blinking restart prompt
+  if (Math.sin(G.t * 4.2) > -0.35) {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 15px "Courier New", monospace';
+    ctx.shadowColor = accent; ctx.shadowBlur = 12;
+    ctx.fillStyle = accent;
+    ctx.fillText('PRESS R TO ' + (kind === 'win' ? 'JACK IN AGAIN' : 'RETRY'), VW / 2, py + ph - 18);
+    ctx.shadowBlur = 0;
+  }
+}
+
+/* ================= 8j. MASTER RENDER ================= */
+function render() {
+  // Reset to device pixels, then to virtual-unit transform
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+  ctx.clearRect(0, 0, VW, VH);
+
+  if (G.state === 'start') {
+    drawStartScreen();
+    return;
+  }
+
+  const sh = shakeOffset();
+
+  // Parallax background + world (camera-space with shake)
+  ctx.save();
+  ctx.translate(sh.x, sh.y);
+  drawBackground();
+  drawGround();
+  drawPlatforms();
+  drawTokens();
+  drawCheckpoints();
+  drawEnemies();
+  drawBoss();
+  drawPlayer();
+  drawShots();
+  drawParticles();
+  drawFloaters();
+  ctx.restore();
+  drawHUD();
+
+  if (G.state === 'win') drawEndPanel('win');
+  else if (G.state === 'gameover') drawEndPanel('gameover');
+}
+
+/* ------------------------------------------------------------
+   9. MAIN LOOP
+   ------------------------------------------------------------ */
+let last = performance.now();
+function frame(now) {
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 1 / 20) dt = 1 / 20;    // clamp huge frames (tab switch)
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
