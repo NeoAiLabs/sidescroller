@@ -1,0 +1,994 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HERMES: SHORELINE GLITCH</title>
+<style>
+  /* Full-window retro-tech frame around a fixed-resolution game canvas. */
+  html, body { margin:0; padding:0; height:100%; background:#04050d; overflow:hidden;
+               font-family:"Courier New", monospace; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+          background:radial-gradient(circle at 50% 35%, #16183f 0%, #07081a 55%, #03040b 100%); }
+  canvas { display:block; background:#05060f;
+           box-shadow:0 0 70px rgba(0,255,220,.18), 0 0 0 2px rgba(0,255,220,.28);
+           cursor:crosshair; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+
+/* ============================================================
+   HERMES: SHORELINE GLITCH
+   A single-file HTML5 side-scroller. No external assets.
+   ============================================================ */
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 1280, H = 720;          // logical resolution (scaled by CSS to fit window)
+const GROUND = 560;               // top of the ground
+const WORLD_W = 9200;             // level width
+const BOSS_TRIGGER = 8250;        // x where the boss fight begins
+
+/* ---------- Responsive scaling (letterbox to window) ---------- */
+function resize() {
+  const pad = 24;
+  const scale = Math.min((innerWidth - pad) / W, (innerHeight - pad) / H);
+  canvas.style.width  = Math.floor(W * scale) + 'px';
+  canvas.style.height = Math.floor(H * scale) + 'px';
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- Input ---------- */
+const keys = {};
+let mouseHeld = false;
+const MOVE_KEYS = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space',
+                   'KeyW','KeyA','KeyS','KeyD','KeyJ','KeyR','KeyP'];
+addEventListener('keydown', e => {
+  if (MOVE_KEYS.includes(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  if (e.code === 'Enter' && state === 'START') startGame();
+  if (e.code === 'KeyR' && (state === 'OVER' || state === 'WIN')) startGame();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+canvas.addEventListener('mousedown', e => { if (e.button === 0) mouseHeld = true; });
+addEventListener('mouseup', e => { if (e.button === 0) mouseHeld = false; });
+function down(...codes){ return codes.some(c => keys[c]); }
+
+/* ---------- Global game state ---------- */
+let state = 'START';              // START | PLAY | WIN | OVER
+let last = 0, time = 0, dt = 1;
+let cam = { x:0, y:0 };
+let score = 0, tokenCount = 0, shake = 0, flashScreen = 0;
+let respawn = { x:100, y:GROUND - 38 };
+let player;
+let platforms = [], tokens = [], enemies = [], checkpoints = [];
+let bullets = [], enemyShots = [], particles = [], bossBubbles = [], floaters = [];
+let boss;
+let shootCd = 0;
+let bannerText = '', bannerTimer = 0;
+
+/* ---------- Small helpers ---------- */
+const rand  = (a,b) => a + Math.random()*(b-a);
+const clamp = (v,a,b) => v < a ? a : v > b ? b : v;
+const overlap = (a,b) => a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y;
+function aabb(ax,ay,aw,ah,b){ return ax < b.x+b.w && ax+aw > b.x && ay < b.y+b.h && ay+ah > b.y; }
+
+function burst(x,y,color,n=12,spd=4){
+  for (let i=0;i<n;i++){
+    const a = rand(0,Math.PI*2), s = rand(spd*0.3,spd);
+    particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-1,life:rand(18,40),
+                    max:40,color,size:rand(2,5),grav:0.12});
+  }
+}
+function floatText(x,y,txt,color){ floaters.push({x,y,txt,color,life:55}); }
+function banner(txt, secs=2){ bannerText = txt; bannerTimer = secs*60; }
+
+/* ============================================================
+   LEVEL CONSTRUCTION
+   ============================================================ */
+function addGround(x1,x2){
+  platforms.push({x:x1, y:GROUND, w:x2-x1, h:H-GROUND+200, ground:true});
+}
+function addPlat(x,y,w){ platforms.push({x, y, w, h:18, ground:false}); }
+
+function buildLevel(){
+  platforms = []; tokens = []; enemies = []; checkpoints = [];
+  bullets = []; enemyShots = []; particles = []; bossBubbles = []; floaters = [];
+
+  // Ground with two watery gaps.
+  addGround(0, 2620);
+  addGround(2800, 5180);
+  addGround(5370, WORLD_W);
+
+  // Floating platforms (a mix of beach steps, server shelves and neon ledges).
+  const plats = [
+    [420,470,140],[700,430,120],[980,480,160],[1300,420,120],[1560,470,140],
+    [1900,430,130],[2200,480,150],
+    [2900,470,150],[3200,420,130],[3500,470,160],[3820,410,130],[4100,460,140],
+    [4450,420,150],[4780,470,140],
+    [5500,460,150],[5800,410,130],[6100,470,160],[6420,420,140],[6750,470,150],
+    [7050,410,130],[7380,460,140],[7700,420,150],
+    // boss arena ledges for dodging
+    [8380,470,120],[8620,420,120],[8860,470,120]
+  ];
+  plats.forEach(p => addPlat(p[0],p[1],p[2]));
+
+  // Helper: lay a row/col of tokens above a platform.
+  function tokenRow(x,y,n,gap=38){
+    for (let i=0;i<n;i++) tokens.push({x:x+i*gap, y, w:20, h:20, spin:rand(0,6)});
+  }
+  tokenRow(450,430,3); tokenRow(730,390,2); tokenRow(1010,440,4);
+  tokenRow(1330,380,2); tokenRow(1590,430,3); tokenRow(1930,390,2); tokenRow(2230,440,3);
+  tokenRow(1180,510,3); tokenRow(2080,510,2);
+  tokenRow(2930,430,3); tokenRow(3230,380,2); tokenRow(3530,430,4); tokenRow(3850,370,2);
+  tokenRow(4130,420,3); tokenRow(4480,380,3); tokenRow(4810,430,2); tokenRow(3000,510,2);
+  tokenRow(5530,420,3); tokenRow(5830,370,2); tokenRow(6130,430,4); tokenRow(6450,380,2);
+  tokenRow(6780,430,3); tokenRow(7080,370,2); tokenRow(7410,420,3); tokenRow(7730,380,2);
+  tokenRow(8400,430,2); tokenRow(8640,380,2); tokenRow(8880,430,2);
+
+  // Enemies: corrupted shellfish (ground), rogue terminals (ground), error bubbles (air).
+  function shellfish(x,min,max){ enemies.push({type:'shell',x,y:GROUND-26,w:42,h:26,vx:1.1,
+                              min,max,hp:2,maxHp:2,t:rand(0,10),hit:0}); }
+  function terminal(x,min,max){  enemies.push({type:'term',x,y:GROUND-46,w:36,h:46,vx:0.7,
+                              min,max,hp:3,maxHp:3,t:rand(0,10),hit:0,shot:rand(40,120)}); }
+  function bubble(x,y,min,max){  enemies.push({type:'bubble',x,y,w:30,h:30,vx:0.6,
+                              min,max,hp:1,maxHp:1,t:rand(0,10),hit:0,baseY:y}); }
+
+  shellfish(600,480,900); shellfish(1450,1200,1720); terminal(2050,1950,2320);
+  bubble(1120,360,1000,1300); bubble(2320,340,2150,2500);
+  shellfish(3050,2850,3350); terminal(3600,3400,3900); shellfish(4250,4000,4550);
+  bubble(3970,350,3800,4200); terminal(4700,4550,5000); bubble(3300,330,3100,3500);
+  shellfish(5650,5450,5950); terminal(6250,6050,6500); bubble(6000,340,5800,6250);
+  shellfish(6950,6750,7200); terminal(7550,7400,7850); bubble(7220,330,7000,7450);
+  bubble(7900,360,7750,8050); terminal(8040,7950,8180);
+
+  // Checkpoints (flag poles) spread across the three biomes.
+  checkpoints = [
+    {x:2700,y:GROUND-70,w:8,h:70,active:false},
+    {x:5450,y:GROUND-70,w:8,h:70,active:false},
+    {x:8180,y:GROUND-70,w:8,h:70,active:false}
+  ];
+
+  // The disfigured cyber-lobster boss.
+  boss = {x:8680,y:300,w:230,h:170,hp:38,maxHp:38,active:false,dead:false,
+          t:0,vx:1.15,atk:90,flash:0,claw:0,dash:0,phase:0};
+}
+
+/* ============================================================
+   PLAYER / GAME FLOW
+   ============================================================ */
+function makePlayer(){
+  return {x:100,y:GROUND-38,w:28,h:38,vx:0,vy:0,facing:1,grounded:false,
+          hp:5,maxHp:5,inv:0,coyote:0,jumpBuf:0,walk:0};
+}
+function startGame(){
+  buildLevel();
+  player = makePlayer();
+  respawn = {x:100,y:GROUND-38};
+  score = 0; tokenCount = 0; shootCd = 0; shake = 0; flashScreen = 0;
+  cam.x = 0; cam.y = 0;
+  state = 'PLAY';
+  banner('SHORELINE GLITCH // GO!', 2);
+}
+function damagePlayer(amount){
+  if (player.inv > 0 || state !== 'PLAY') return;
+  player.hp -= amount;
+  player.inv = 80;
+  shake = 14; flashScreen = 10;
+  burst(player.x+14, player.y+18, '#ff4d7d', 14, 5);
+  if (player.hp <= 0){ player.hp = 0; state = 'OVER'; }
+}
+function killPlayerByFall(){
+  if (state !== 'PLAY') return;
+  player.hp -= 1; player.inv = 80;
+  if (player.hp <= 0){ player.hp = 0; state = 'OVER'; }
+  respawnPlayer();
+}
+function respawnPlayer(){
+  player.x = respawn.x; player.y = respawn.y;
+  player.vx = 0; player.vy = 0; player.inv = 90;
+  cam.x = clamp(player.x - W*0.35, 0, WORLD_W - W);
+  burst(player.x+14, player.y+18, '#33fff0', 16, 5);
+}
+
+/* ============================================================
+   UPDATE
+   ============================================================ */
+function update(){
+  time += dt;
+  if (shake > 0) shake -= dt;
+  if (flashScreen > 0) flashScreen -= dt;
+  if (bannerTimer > 0) bannerTimer -= dt;
+
+  if (state !== 'PLAY'){
+    updateParticles();
+    return;
+  }
+
+  /* --- Player horizontal input & physics --- */
+  const left = down('ArrowLeft','KeyA'), right = down('ArrowRight','KeyD');
+  const accel = 0.9, maxSpeed = 5.2, friction = 0.78;
+  if (left)  { player.vx -= accel*dt; player.facing = -1; }
+  if (right) { player.vx += accel*dt; player.facing = 1; }
+  if (!left && !right) player.vx *= Math.pow(friction, dt);
+  player.vx = clamp(player.vx, -maxSpeed, maxSpeed);
+
+  // Jump with coyote time + input buffering for a forgiving feel.
+  if (down('Space','ArrowUp','KeyW')) player.jumpBuf = 8; else player.jumpBuf = Math.max(0,player.jumpBuf-dt);
+  if (player.grounded) player.coyote = 8; else player.coyote = Math.max(0,player.coyote-dt);
+  if (player.jumpBuf > 0 && player.coyote > 0){
+    player.vy = -13.6; player.grounded = false; player.jumpBuf = 0; player.coyote = 0;
+    burst(player.x+14, player.y+38, '#8bf', 7, 2.6);
+  }
+  player.vy += 0.68*dt;
+  if (player.vy > 17) player.vy = 17;
+  if (player.inv > 0) player.inv -= dt;
+  player.walk += Math.abs(player.vx)*0.12*dt;
+
+  moveAndCollide(player);
+
+  // Pit / out-of-bounds death.
+  if (player.y > H + 120) killPlayerByFall();
+  player.x = clamp(player.x, 0, WORLD_W - player.w);
+
+  /* --- Shooting prompt bolts --- */
+  shootCd -= dt;
+  if ((down('KeyJ') || mouseHeld) && shootCd <= 0){
+    shootBolt(); shootCd = 11;
+  }
+
+  /* --- Camera follow (smoothed) --- */
+  const targetCam = boss && boss.active
+    ? clamp(boss.x - W*0.5, 0, WORLD_W - W)
+    : clamp(player.x - W*0.34, 0, WORLD_W - W);
+  cam.x += (targetCam - cam.x) * 0.09 * dt;
+  cam.x = clamp(cam.x, 0, WORLD_W - W);
+
+  /* --- Checkpoints --- */
+  for (const cp of checkpoints){
+    if (!cp.active && overlap(player, cp)){
+      cp.active = true;
+      respawn = {x:cp.x+20, y:GROUND-38};
+      player.hp = Math.min(player.maxHp, player.hp + 2);
+      banner('CHECKPOINT SYNCED  //  +2 HP', 1.8);
+      burst(cp.x+4, cp.y+10, '#39ff88', 18, 4);
+    }
+  }
+
+  /* --- Tokens --- */
+  for (const t of tokens){
+    t.spin += 0.12*dt;
+    if (!t.got && overlap(player, t)){
+      t.got = true; tokenCount++; score += 25;
+      floatText(t.x, t.y, '+25', '#ffe66d');
+      burst(t.x+10, t.y+10, '#ffe66d', 8, 3);
+    }
+  }
+
+  /* --- Enemies --- */
+  for (const e of enemies) updateEnemy(e);
+
+  /* --- Boss trigger / logic --- */
+  if (!boss.active && !boss.dead && player.x > BOSS_TRIGGER){
+    boss.active = true;
+    banner('!! DISFIGURED CYBER-LOBSTER !!', 2.6);
+    shake = 20;
+  }
+  if (boss.active && !boss.dead) updateBoss();
+
+  /* --- Projectiles --- */
+  updateBullets();
+  updateParticles();
+
+  // Keep player inside the arena during the fight.
+  if (boss.active && !boss.dead){
+    player.x = clamp(player.x, BOSS_TRIGGER, WORLD_W - 40);
+  }
+}
+
+/* Generic AABB physics against all solid platforms (separate X then Y). */
+function moveAndCollide(o){
+  o.x += o.vx*dt;
+  for (const p of platforms){
+    if (!overlap(o,p)) continue;
+    if (o.vx > 0) o.x = p.x - o.w;
+    else if (o.vx < 0) o.x = p.x + p.w;
+    o.vx = 0;
+  }
+  o.y += o.vy*dt;
+  o.grounded = false;
+  for (const p of platforms){
+    if (!overlap(o,p)) continue;
+    if (o.vy > 0){ o.y = p.y - o.h; o.grounded = true; }
+    else if (o.vy < 0){ o.y = p.y + p.h; }
+    o.vy = 0;
+  }
+}
+
+/* ---------- Enemies ---------- */
+function updateEnemy(e){
+  e.t += dt;
+  if (e.hit > 0) e.hit -= dt;
+
+  if (e.type === 'shell' || e.type === 'term'){
+    // Patrol between bounds; terminals also fire slow error shots.
+    e.x += e.vx*dt;
+    if (e.x < e.min){ e.x = e.min; e.vx *= -1; }
+    if (e.x > e.max){ e.x = e.max; e.vx *= -1; }
+    e.vy = (e.vy||0) + 0.6*dt;
+    e.y += e.vy*dt;
+    for (const p of platforms){
+      if (!overlap(e,p)) continue;
+      if (e.vy > 0){ e.y = p.y - e.h; }
+      e.vy = 0;
+    }
+    if (e.type === 'term'){
+      e.shot -= dt;
+      if (e.shot <= 0 && Math.abs(e.x - player.x) < 420){
+        e.shot = rand(90,160);
+        enemyShots.push({x:e.x+10,y:e.y+10,w:12,h:12,vx:(player.x<e.x?-1:1)*3.4,life:180});
+      }
+    }
+  } else {
+    // Error bubble: gentle drift + vertical bob.
+    e.x += e.vx*dt;
+    if (e.x < e.min){ e.x = e.min; e.vx *= -1; }
+    if (e.x > e.max){ e.x = e.max; e.vx *= -1; }
+    e.y = e.baseY + Math.sin(e.t*0.05)*26;
+  }
+
+  if (overlap(player,e)) damagePlayer(1);
+}
+
+/* ---------- Projectiles ---------- */
+function shootBolt(){
+  const dir = player.facing;
+  bullets.push({x:player.x + (dir>0?player.w: -14), y:player.y+14, w:16, h:8,
+                vx:dir*11, life:75, trail:[]});
+  burst(player.x+(dir>0?player.w:0), player.y+18, '#7df9ff', 4, 2);
+}
+function updateBullets(){
+  for (let i=bullets.length-1;i>=0;i--){
+    const b = bullets[i];
+    b.trail.push({x:b.x,y:b.y}); if (b.trail.length>6) b.trail.shift();
+    b.x += b.vx*dt; b.life -= dt;
+    let dead = b.life <= 0 || b.x < cam.x-60 || b.x > cam.x+W+60;
+
+    // Hit enemies.
+    if (!dead) for (const e of enemies){
+      if (overlap(b,e)){
+        e.hp--; e.hit = 10; dead = true;
+        burst(b.x,b.y,'#ff5ea8',8,3.5);
+        if (e.hp <= 0){
+          score += 100; floatText(e.x,e.y,'+100','#ff8ad4');
+          burst(e.x+e.w/2,e.y+e.h/2,'#ff4fa8',20,5);
+          e.dead = true;
+        }
+        break;
+      }
+    }
+    // Hit the boss.
+    if (!dead && boss.active && !boss.dead && aabb(b.x,b.y,b.w,b.h,boss)){
+      boss.hp--; boss.flash = 8; dead = true;
+      score += 60; floatText(b.x,b.y,'+60','#ffe66d');
+      burst(b.x,b.y,'#ff3b6b',14,5);
+      shake = 6;
+      if (boss.hp <= 0) defeatBoss();
+    }
+    if (dead) bullets.splice(i,1);
+  }
+  enemies = enemies.filter(e => !e.dead);
+
+  for (let i=enemyShots.length-1;i>=0;i--){
+    const s = enemyShots[i];
+    s.x += s.vx*dt; s.life -= dt;
+    if (overlap(s,player)){ damagePlayer(1); s.life = 0; }
+    if (s.life<=0 || s.x<cam.x-60 || s.x>cam.x+W+60) enemyShots.splice(i,1);
+  }
+}
+
+/* ---------- Boss ---------- */
+function updateBoss(){
+  boss.t += dt;
+  if (boss.flash > 0) boss.flash -= dt;
+  boss.phase = boss.hp < boss.maxHp/2 ? 1 : 0;
+  boss.claw += dt*0.08;
+
+  // Movement: hover left-right, occasionally dash toward the player.
+  if (boss.dash > 0){
+    boss.dash -= dt;
+    boss.vx = (player.x < boss.x ? -1 : 1) * 3.2;
+  } else {
+    boss.vx = (boss.phase ? 1.7 : 1.15) * Math.sin(boss.t*0.012) || boss.vx;
+  }
+  boss.x += boss.vx*dt;
+  if (boss.x < 8320){ boss.x = 8320; boss.vx = Math.abs(boss.vx); }
+  if (boss.x > 8920){ boss.x = 8920; boss.vx = -Math.abs(boss.vx); }
+  boss.y = 280 + Math.sin(boss.t*0.03)*18;
+
+  // Attack timer: rain glitch bubbles; faster in phase 2.
+  boss.atk -= dt;
+  if (boss.atk <= 0){
+    boss.atk = boss.phase ? rand(55,90) : rand(95,140);
+    const count = boss.phase ? 5 : 3;
+    for (let i=0;i<count;i++){
+      bossBubbles.push({x:rand(8300,8950), y:120, w:22, h:22, vy:rand(2,4),
+                        vx:rand(-0.6,0.6), t:rand(0,10), life:260});
+    }
+    if (Math.random()<0.5) boss.dash = 34;
+    shake = 5;
+  }
+
+  if (overlap(player,boss)) damagePlayer(1);
+
+  // Falling glitch bubbles.
+  for (let i=bossBubbles.length-1;i>=0;i--){
+    const g = bossBubbles[i];
+    g.t += dt; g.life -= dt;
+    g.vy += 0.12*dt; g.y += g.vy*dt; g.x += g.vx*dt;
+    if (overlap(g,player)){ damagePlayer(1); g.life = 0; burst(g.x,g.y,'#b06bff',10,4); }
+    if (g.y > GROUND-4) burst(g.x,g.y,'#b06bff',5,2);
+    if (g.life<=0 || g.y > GROUND+20) bossBubbles.splice(i,1);
+  }
+}
+function defeatBoss(){
+  boss.dead = true; boss.active = false;
+  score += 2000; shake = 30; flashScreen = 16;
+  for (let i=0;i<8;i++) burst(boss.x+rand(0,boss.w), boss.y+rand(0,boss.h),
+                             ['#ff3b6b','#ffe66d','#7df9ff','#b06bff'][i%4], 18, 7);
+  banner('CYBER-LOBSTER DELETED!', 3);
+  state = 'WIN';
+}
+
+function updateParticles(){
+  for (let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.x += p.vx*dt; p.y += p.vy*dt; p.vy += (p.grav||0)*dt; p.life -= dt;
+    if (p.life<=0) particles.splice(i,1);
+  }
+  for (let i=floaters.length-1;i>=0;i--){
+    floaters[i].y -= 0.7*dt; floaters[i].life -= dt;
+    if (floaters[i].life<=0) floaters.splice(i,1);
+  }
+}
+
+/* ============================================================
+   RENDERING
+   ============================================================ */
+function render(){
+  ctx.save();
+  // Screen shake.
+  if (shake > 0) ctx.translate(rand(-shake,shake)*0.5, rand(-shake,shake)*0.5);
+
+  drawBackground();
+  drawWorld();
+  drawEntities();
+  drawParticles();
+  ctx.restore();
+
+  drawHUD();
+  if (bannerTimer > 0) drawBanner();
+  if (state === 'START') drawStartScreen();
+  if (state === 'OVER')  drawOverScreen();
+  if (state === 'WIN')   drawWinScreen();
+
+  if (flashScreen > 0){
+    ctx.fillStyle = 'rgba(255,255,255,'+ (flashScreen/16*0.5) +')';
+    ctx.fillRect(0,0,W,H);
+  }
+}
+
+/* ---------- Parallax background with 3 biomes ---------- */
+function biomeWeights(x){
+  // Crossfade between beach -> server -> cyber zones.
+  let wB=0,wS=0,wC=0;
+  if (x < 3000){ const t = clamp((x-2400)/600,0,1); wB=1-t; wS=t; }
+  else if (x < 6500){ const t = clamp((x-5900)/600,0,1); wS=1-t; wC=t; }
+  else wC=1;
+  return [wB,wS,wC];
+}
+function drawBackground(){
+  const center = cam.x + W/2;
+  const [wB,wS,wC] = biomeWeights(center);
+  ctx.fillStyle = '#05060f'; ctx.fillRect(0,0,W,H);
+
+  if (wB>0){ ctx.save(); ctx.globalAlpha=wB; drawBeach(); ctx.restore(); }
+  if (wS>0){ ctx.save(); ctx.globalAlpha=wS; drawServer(); ctx.restore(); }
+  if (wC>0){ ctx.save(); ctx.globalAlpha=wC; drawCyber(); ctx.restore(); }
+
+  // Foreground scanline haze (retro CRT vibe).
+  ctx.globalAlpha = 0.05; ctx.fillStyle = '#000';
+  for (let y=0;y<H;y+=4) ctx.fillRect(0,y,W,2);
+  ctx.globalAlpha = 1;
+}
+function drawBeach(){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#ff7a9c'); g.addColorStop(0.45,'#ffb26b'); g.addColorStop(1,'#3a2a6a');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  // Sun.
+  ctx.fillStyle='rgba(255,236,170,.85)'; ctx.beginPath(); ctx.arc(980,190,86,0,7); ctx.fill();
+  // Ocean band with animated neon waves.
+  const off = cam.x*0.12;
+  ctx.fillStyle='rgba(20,70,110,.65)'; ctx.fillRect(0,360,W,GROUND-360);
+  ctx.strokeStyle='rgba(0,255,220,.5)'; ctx.lineWidth=3;
+  for (let row=0; row<4; row++){
+    ctx.beginPath();
+    for (let x=0;x<=W;x+=16){
+      const y = 380+row*34 + Math.sin((x+off)*0.02 + time*0.04 + row)*6;
+      x===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+    }
+    ctx.stroke();
+  }
+  // Palm silhouettes (far layer).
+  const poff = (cam.x*0.18)%360;
+  for (let i=-1;i<5;i++){
+    const px=i*360 - poff + 60;
+    ctx.strokeStyle='#241640'; ctx.lineWidth=12; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(px,GROUND); ctx.quadraticCurveTo(px+16,400,px+40,320); ctx.stroke();
+    ctx.lineWidth=7;
+    for (let a=0;a<6;a++){
+      const ang = -Math.PI/2 + (a-2.5)*0.45;
+      ctx.beginPath(); ctx.moveTo(px+40,320);
+      ctx.quadraticCurveTo(px+40+Math.cos(ang)*55, 310+Math.sin(ang)*40,
+                           px+40+Math.cos(ang)*95, 330+Math.sin(ang)*70);
+      ctx.stroke();
+    }
+  }
+}
+function drawServer(){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#071428'); g.addColorStop(1,'#0a0a22');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  // Perspective grid floor glow.
+  ctx.strokeStyle='rgba(0,255,180,.08)'; ctx.lineWidth=1;
+  for (let x=0;x<W;x+=60){ ctx.beginPath(); ctx.moveTo(x,360); ctx.lineTo(x,H); ctx.stroke(); }
+  for (let y=360;y<H;y+=40){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+  // Server racks with blinking LEDs.
+  const off = (cam.x*0.28)%220;
+  for (let i=-1;i<8;i++){
+    const rx=i*220 - off;
+    ctx.fillStyle='#0e1c33'; ctx.fillRect(rx+20,140,150,420);
+    ctx.strokeStyle='rgba(80,150,200,.35)'; ctx.strokeRect(rx+20,140,150,420);
+    for (let r=0;r<9;r++){
+      const ry=158+r*44;
+      ctx.fillStyle='#122742'; ctx.fillRect(rx+32,ry,126,34);
+      ctx.fillStyle='#0a1626'; ctx.fillRect(rx+40,ry+8,70,18);
+      for (let l=0;l<3;l++){
+        ctx.fillStyle = (Math.sin(time*0.1 + i*3 + r + l)>0)?'#3dffb0':'#1a5a48';
+        ctx.fillRect(rx+118+l*11, ry+12, 6,6);
+      }
+    }
+  }
+}
+function drawCyber(){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#170a35'); g.addColorStop(0.6,'#2a0b46'); g.addColorStop(1,'#0a0620');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  // Neon moon.
+  ctx.fillStyle='rgba(255,60,160,.25)'; ctx.beginPath(); ctx.arc(1030,150,110,0,7); ctx.fill();
+  ctx.fillStyle='rgba(255,120,200,.6)'; ctx.beginPath(); ctx.arc(1030,150,70,0,7); ctx.fill();
+  // Skyline with lit windows.
+  const off=(cam.x*0.22)%150;
+  for (let i=-1;i<10;i++){
+    const bx=i*150-off, bh=180+((i*97)%220);
+    ctx.fillStyle='#120a2e'; ctx.fillRect(bx,GROUND-bh,120,bh);
+    ctx.strokeStyle='rgba(0,255,220,.25)'; ctx.strokeRect(bx,GROUND-bh,120,bh);
+    for (let wy=GROUND-bh+16; wy<GROUND-16; wy+=26){
+      for (let wx=bx+12; wx<bx+110; wx+=22){
+        if ((wx*wy+i)%5<2){
+          ctx.fillStyle = (wx+wy)%3===0 ? '#ff4fa8' : '#33e0ff';
+          ctx.fillRect(wx,wy,10,12);
+        }
+      }
+    }
+  }
+  // Drifting matrix glyph rain.
+  ctx.fillStyle='rgba(60,255,160,.12)';
+  ctx.font='16px monospace';
+  for (let i=0;i<30;i++){
+    const gx=(i*137 - cam.x*0.1 + W)%W;
+    const gy=(i*91 + time*(1+i%3)*2)%H;
+    ctx.fillText(String.fromCharCode(0x30A0+(i*7)%90), gx, gy);
+  }
+}
+
+/* ---------- World geometry (platforms, gaps, checkpoints) ---------- */
+function drawWorld(){
+  const zoneName = biomeWeights(cam.x+W/2)[2]>0.5?'CYBER':(biomeWeights(cam.x+W/2)[1]>0.5?'SERVER':'BEACH');
+  const topCol = zoneName==='CYBER'?'#ff4fa8':zoneName==='SERVER'?'#33ffb0':'#ffd166';
+  const fillCol= zoneName==='CYBER'?'#1b0c33':zoneName==='SERVER'?'#0c2033':'#2a1b30';
+
+  for (const p of platforms){
+    const sx = p.x - cam.x;
+    if (sx > W+50 || sx + p.w < -50) continue;
+    ctx.fillStyle = fillCol; ctx.fillRect(sx,p.y,p.w,p.h);
+    ctx.fillStyle = topCol; ctx.fillRect(sx,p.y,p.w,6);
+    // Circuit detailing.
+    ctx.fillStyle='rgba(255,255,255,.06)';
+    for (let x=10;x<p.w-10;x+=28) ctx.fillRect(sx+x,p.y+14,14,4);
+  }
+
+  // Watery gaps.
+  for (const [g1,g2] of [[2620,2800],[5180,5370]]){
+    const sx=g1-cam.x;
+    if (sx>W||sx+(g2-g1)<0) continue;
+    const wg=ctx.createLinearGradient(0,GROUND,0,H);
+    wg.addColorStop(0,'rgba(0,220,255,.75)'); wg.addColorStop(1,'rgba(0,40,90,.9)');
+    ctx.fillStyle=wg; ctx.fillRect(sx,GROUND,g2-g1,H-GROUND);
+    ctx.strokeStyle='#9ffff0'; ctx.lineWidth=3; ctx.beginPath();
+    for (let x=0;x<=g2-g1;x+=8){
+      const y=GROUND+6+Math.sin(x*0.1+time*0.08)*5;
+      x===0?ctx.moveTo(sx+x,y):ctx.lineTo(sx+x,y);
+    }
+    ctx.stroke();
+  }
+
+  // Checkpoints.
+  for (const cp of checkpoints){
+    const sx=cp.x-cam.x;
+    if (sx<-60||sx>W+60) continue;
+    ctx.fillStyle='#9fb4d8'; ctx.fillRect(sx,cp.y,cp.w,cp.h);
+    const col = cp.active ? '#39ff88' : '#66748f';
+    ctx.fillStyle=col;
+    ctx.beginPath(); ctx.moveTo(sx+8,cp.y+2); ctx.lineTo(sx+52,cp.y+14);
+    ctx.lineTo(sx+8,cp.y+30); ctx.closePath(); ctx.fill();
+    if (cp.active){
+      ctx.fillStyle='rgba(57,255,136,'+(0.35+Math.sin(time*0.1)*0.2)+')';
+      ctx.beginPath(); ctx.arc(sx+8,cp.y+4,26,0,7); ctx.fill();
+    }
+  }
+
+  // Boss arena energy gate (visible when fight active).
+  if (boss && boss.active && !boss.dead){
+    const gx = BOSS_TRIGGER - cam.x;
+    ctx.fillStyle='rgba(255,60,140,'+(0.25+Math.sin(time*0.2)*0.1)+')';
+    ctx.fillRect(gx-6,GROUND-230,8,230);
+    ctx.fillStyle='#ff8ac4'; ctx.fillRect(gx-7,GROUND-230,10,8);
+  }
+}
+
+/* ---------- Entities ---------- */
+function drawEntities(){
+  // Tokens.
+  for (const t of tokens){
+    if (t.got) continue;
+    const sx=t.x-cam.x;
+    if (sx<-40||sx>W+40) continue;
+    ctx.save(); ctx.translate(sx+10,t.y+10+Math.sin(t.spin)*3);
+    const sq=Math.abs(Math.cos(t.spin))*8+3;
+    ctx.shadowColor='#ffe66d'; ctx.shadowBlur=14;
+    ctx.fillStyle='#ffd23f'; ctx.fillRect(-sq,-sq,sq*2,sq*2);
+    ctx.shadowBlur=0; ctx.fillStyle='#7a5a00'; ctx.font='bold 13px monospace';
+    ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('T',0,1);
+    ctx.restore();
+  }
+
+  // Enemies.
+  for (const e of enemies){
+    const sx=e.x-cam.x;
+    if (sx<-70||sx>W+70) continue;
+    ctx.save(); ctx.translate(sx,e.y);
+    if (e.hit>0) ctx.globalAlpha=0.6+Math.sin(time)*0.4;
+    if (e.type==='shell') drawShellfish(e);
+    else if (e.type==='term') drawTerminal(e);
+    else drawErrorBubble(e);
+    ctx.restore();
+  }
+
+  // Player.
+  if (!(player.inv>0 && Math.floor(time*0.4)%2===0)) drawPlayer(player.x-cam.x, player.y);
+
+  // Bullets.
+  for (const b of bullets){
+    const sx=b.x-cam.x;
+    ctx.strokeStyle='rgba(125,249,255,.5)'; ctx.lineWidth=3;
+    ctx.beginPath();
+    for (let i=0;i<b.trail.length;i++){
+      const t=b.trail[i]; i===0?ctx.moveTo(t.x-cam.x,t.y+4):ctx.lineTo(t.x-cam.x,t.y+4);
+    }
+    ctx.stroke();
+    ctx.fillStyle='#eaffff'; ctx.shadowColor='#7df9ff'; ctx.shadowBlur=12;
+    ctx.fillRect(sx,b.y,b.w,b.h); ctx.shadowBlur=0;
+  }
+
+  // Enemy shots.
+  for (const s of enemyShots){
+    ctx.fillStyle='#ff5e8a'; ctx.shadowColor='#ff2e6a'; ctx.shadowBlur=10;
+    ctx.fillRect(s.x-cam.x,s.y,s.w,s.h); ctx.shadowBlur=0;
+  }
+
+  // Boss.
+  if (boss && boss.active && !boss.dead) drawBoss();
+}
+
+/* Tiny hooded terminal explorer with glowing eyes and a fluttery cape. */
+function drawPlayer(sx, sy){
+  ctx.save(); ctx.translate(sx + player.w/2, sy + player.h);
+  ctx.scale(player.facing,1);
+  const bob = player.grounded ? Math.sin(player.walk*2)*1.5 : 0;
+  ctx.translate(0,bob);
+
+  // Cape (flutters opposite movement).
+  const flap = Math.sin(time*0.2)*4 - player.vx*1.6;
+  ctx.fillStyle='#b02a6b';
+  ctx.beginPath(); ctx.moveTo(-4,-30);
+  ctx.quadraticCurveTo(-20-flap,-18,-16-flap,2);
+  ctx.lineTo(2,-6); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#ff5fa8';
+  ctx.beginPath(); ctx.moveTo(-4,-30); ctx.quadraticCurveTo(-18-flap,-16,-15-flap,-2);
+  ctx.lineTo(-6,-14); ctx.closePath(); ctx.fill();
+
+  // Legs.
+  ctx.fillStyle='#1a1030';
+  ctx.fillRect(-8,-9,6,9); ctx.fillRect(3,-9,6,9);
+
+  // Hooded robe.
+  const robe=ctx.createLinearGradient(0,-38,0,0);
+  robe.addColorStop(0,'#2b1b56'); robe.addColorStop(1,'#140d2e');
+  ctx.fillStyle=robe;
+  ctx.beginPath(); ctx.moveTo(-13,-8); ctx.lineTo(-11,-30);
+  ctx.quadraticCurveTo(0,-44,11,-30); ctx.lineTo(13,-8); ctx.closePath(); ctx.fill();
+
+  // Hood shadow + face.
+  ctx.fillStyle='#07060f';
+  ctx.beginPath(); ctx.moveTo(-10,-30); ctx.quadraticCurveTo(0,-42,10,-30);
+  ctx.lineTo(8,-19); ctx.quadraticCurveTo(0,-24,-8,-19); ctx.closePath(); ctx.fill();
+
+  // Glowing eyes.
+  ctx.shadowColor='#5ffdf0'; ctx.shadowBlur=10; ctx.fillStyle='#c8fffb';
+  ctx.fillRect(-6,-26,4,3); ctx.fillRect(2,-26,4,3); ctx.shadowBlur=0;
+
+  // Tiny terminal screen on the chest.
+  ctx.fillStyle='#0c2a33'; ctx.fillRect(-6,-16,12,8);
+  ctx.strokeStyle='#39ffd0'; ctx.lineWidth=1; ctx.strokeRect(-6,-16,12,8);
+  ctx.fillStyle='#39ffd0'; ctx.fillRect(-4,-14,6,1); ctx.fillRect(-4,-11,8,1);
+  ctx.restore();
+}
+
+function drawShellfish(e){
+  const s=1+Math.sin(e.t*0.25)*0.06;
+  ctx.save(); ctx.translate(e.w/2,e.h/2); ctx.scale(s,s);
+  ctx.fillStyle='#7a2a55';
+  ctx.beginPath(); ctx.ellipse(0,0,20,12,Math.sin(e.t*0.1)*0.08,0,7); ctx.fill();
+  // Cracked shell plates.
+  ctx.strokeStyle='#ff6fa8'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(-16,-2); ctx.lineTo(-4,-8); ctx.lineTo(2,-1);
+  ctx.lineTo(12,-9); ctx.stroke();
+  ctx.strokeStyle='#ff2e6a'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(-8,8); ctx.lineTo(0,2); ctx.lineTo(9,9); ctx.stroke();
+  // Glowing eyes.
+  ctx.shadowColor='#ff4fa8'; ctx.shadowBlur=8; ctx.fillStyle='#ffd0e6';
+  ctx.fillRect(-9,-4,4,4); ctx.fillRect(5,-4,4,4); ctx.shadowBlur=0;
+  ctx.restore();
+}
+function drawTerminal(e){
+  ctx.fillStyle='#0a1a2a'; ctx.fillRect(2,e.h-8,5,8); ctx.fillRect(e.w-7,e.h-8,5,8);
+  ctx.fillStyle='#16324a'; ctx.fillRect(0,0,e.w,e.h-8);
+  ctx.strokeStyle='#39ffd0'; ctx.lineWidth=2; ctx.strokeRect(1,1,e.w-2,e.h-10);
+  ctx.fillStyle='#071c18'; ctx.fillRect(5,5,e.w-10,e.h-22);
+  ctx.fillStyle = Math.sin(e.t*0.3)>0 ? '#39ff88' : '#1a8a55';
+  ctx.font='8px monospace';
+  ctx.fillText('ERR_'+((e.t|0)%9),7,15);
+  ctx.fillText('>_'+((e.t|0)%3),7,27);
+}
+function drawErrorBubble(e){
+  const s=1+Math.sin(e.t*0.15)*0.08;
+  ctx.save(); ctx.translate(e.w/2,e.h/2); ctx.scale(s,s);
+  ctx.fillStyle='rgba(150,80,255,.35)'; ctx.strokeStyle='#c48bff'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(0,0,14,0,7); ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#fff'; ctx.font='bold 16px monospace'; ctx.textAlign='center';
+  ctx.textBaseline='middle'; ctx.fillText('!',0,1);
+  ctx.restore();
+}
+
+/* Giant distorted cyber-lobster: mismatched claws, glitch slices, glowing eyes, armour. */
+function drawBoss(){
+  const bx=boss.x-cam.x, by=boss.y;
+  ctx.save(); ctx.translate(bx,by);
+  if (boss.flash>0){ ctx.shadowColor='#fff'; ctx.shadowBlur=30; }
+
+  // Antennae.
+  ctx.strokeStyle='#ff5e8a'; ctx.lineWidth=3;
+  for (const off of [-40,40]){
+    ctx.beginPath(); ctx.moveTo(off,-20);
+    ctx.quadraticCurveTo(off*1.6,-90,off*1.2,-120+Math.sin(boss.t*0.1+off)*20); ctx.stroke();
+  }
+
+  // Tail segments.
+  for (let i=0;i<4;i++){
+    ctx.fillStyle= i%2?'#7a1030':'#9c1640';
+    ctx.beginPath(); ctx.ellipse(-95-i*26, 40+i*10, 24-i*3, 16, 0.3, 0, 7); ctx.fill();
+  }
+
+  // Body shell.
+  const body=ctx.createLinearGradient(0,-40,0,80);
+  body.addColorStop(0,'#e02757'); body.addColorStop(1,'#6c0d2c');
+  ctx.fillStyle=body;
+  ctx.beginPath(); ctx.ellipse(0,20,100,66,0,0,7); ctx.fill();
+
+  // Shell armour plates.
+  ctx.strokeStyle='#ff8ab0'; ctx.lineWidth=3;
+  for (let i=-2;i<=2;i++){
+    ctx.beginPath(); ctx.moveTo(i*30,-30); ctx.quadraticCurveTo(i*38,20,i*26,70); ctx.stroke();
+  }
+  ctx.fillStyle='rgba(0,0,0,.25)';
+  for (let i=0;i<5;i++) ctx.fillRect(-80+i*34, 30, 6, 40);
+
+  // Mismatched claws: big jagged red vs small glitchy blue.
+  const swing=Math.sin(boss.claw)*14;
+  // Left claw (big, red).
+  ctx.save(); ctx.translate(-110,-6+swing); ctx.rotate(Math.sin(boss.claw)*0.2);
+  ctx.fillStyle='#ff3b3b';
+  ctx.beginPath(); ctx.ellipse(0,0,40,26,0,0,7); ctx.fill();
+  ctx.fillStyle='#c21212';
+  ctx.beginPath(); ctx.moveTo(-30,-10); ctx.lineTo(-62,-30); ctx.lineTo(-40,-2); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-30,10); ctx.lineTo(-62,30); ctx.lineTo(-40,2); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // Right claw (small, blue, glitchy).
+  ctx.save(); ctx.translate(112,6-swing); ctx.rotate(-Math.sin(boss.claw)*0.3);
+  ctx.fillStyle='#2ec5ff';
+  ctx.beginPath(); ctx.ellipse(0,0,26,18,0,0,7); ctx.fill();
+  ctx.fillStyle='#1166aa';
+  ctx.beginPath(); ctx.moveTo(20,-6); ctx.lineTo(48,-20); ctx.lineTo(28,2); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(20,6); ctx.lineTo(48,20); ctx.lineTo(28,-2); ctx.closePath(); ctx.fill();
+  ctx.restore();
+
+  // Stalk eyes + glow.
+  ctx.fillStyle='#ffcf3f';
+  ctx.beginPath(); ctx.arc(-26,-30,12,0,7); ctx.arc(26,-30,12,0,7); ctx.fill();
+  ctx.shadowColor='#ffe600'; ctx.shadowBlur=18; ctx.fillStyle='#fff';
+  ctx.fillRect(-30,-34,8,8); ctx.fillRect(22,-34,8,8); ctx.shadowBlur=0;
+  ctx.fillStyle='#111'; ctx.fillRect(-28,-32,4,4); ctx.fillRect(24,-32,4,4);
+
+  // Mouth / mandibles.
+  ctx.strokeStyle='#3a0010'; ctx.lineWidth=4;
+  ctx.beginPath(); ctx.moveTo(-16,40); ctx.lineTo(0,52); ctx.lineTo(16,40); ctx.stroke();
+
+  // Glitch slices.
+  for (let i=0;i<4;i++){
+    if (Math.sin(boss.t*0.5+i*3)>0.4){
+      ctx.fillStyle=['rgba(0,255,220,.5)','rgba(255,0,140,.5)','rgba(180,100,255,.4)'][i%3];
+      const gy=rand(-40,70);
+      ctx.fillRect(rand(-100,60), gy, rand(30,110), rand(3,9));
+    }
+  }
+  ctx.restore();
+
+  // Falling glitch bubbles.
+  for (const g of bossBubbles){
+    const sx=g.x-cam.x;
+    ctx.save(); ctx.translate(sx+g.w/2,g.y+g.h/2);
+    ctx.fillStyle='rgba(176,107,255,.5)'; ctx.strokeStyle='#e0b3ff'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(0,0,12+Math.sin(g.t*0.2)*2,0,7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#fff'; ctx.font='bold 12px monospace'; ctx.textAlign='center';
+    ctx.textBaseline='middle'; ctx.fillText(Math.random()>0.5?'0':'1',0,1);
+    ctx.restore();
+  }
+}
+
+function drawParticles(){
+  for (const p of particles){
+    ctx.globalAlpha=clamp(p.life/p.max,0,1);
+    ctx.fillStyle=p.color; ctx.fillRect(p.x-cam.x,p.y,p.size,p.size);
+  }
+  ctx.globalAlpha=1;
+  ctx.font='bold 16px monospace'; ctx.textAlign='center';
+  for (const f of floaters){
+    ctx.globalAlpha=clamp(f.life/55,0,1);
+    ctx.fillStyle=f.color; ctx.fillText(f.txt,f.x-cam.x,f.y);
+  }
+  ctx.globalAlpha=1; ctx.textAlign='left';
+}
+
+/* ---------- HUD & screens ---------- */
+function panel(x,y,w,h){
+  ctx.fillStyle='rgba(6,10,26,.78)'; ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle='rgba(0,255,220,.45)'; ctx.lineWidth=2; ctx.strokeRect(x,y,w,h);
+}
+function drawHUD(){
+  if (state==='START') return;
+  panel(16,16,300,70);
+  // Health hearts.
+  ctx.fillStyle='#ff5e8a'; ctx.font='20px monospace';
+  let hearts=''; for (let i=0;i<player.maxHp;i++) hearts += i<player.hp?'♥':'♡';
+  ctx.fillText(hearts,28,44);
+  ctx.fillStyle='#8bf9ff'; ctx.font='13px monospace';
+  ctx.fillText('SCORE '+String(score).padStart(5,'0'),28,66);
+  ctx.fillStyle='#ffe66d';
+  ctx.fillText('TOKENS '+tokenCount,160,66);
+
+  // Progress bar toward the boss.
+  const pw=360, px=W/2-pw/2;
+  panel(px-8,16,pw+16,30);
+  ctx.fillStyle='rgba(255,255,255,.1)'; ctx.fillRect(px,24,pw,14);
+  const prog = boss && boss.dead ? 1 : clamp(player.x/BOSS_TRIGGER,0,1);
+  const pg=ctx.createLinearGradient(px,0,px+pw,0);
+  pg.addColorStop(0,'#33ffd0'); pg.addColorStop(1,'#ff4fa8');
+  ctx.fillStyle=pg; ctx.fillRect(px,24,pw*prog,14);
+  ctx.fillStyle='#fff'; ctx.font='10px monospace'; ctx.textAlign='center';
+  ctx.fillText('SHORELINE PROGRESS',px+pw/2,22); ctx.textAlign='left';
+
+  // Boss health bar.
+  if (boss && boss.active && !boss.dead){
+    panel(W/2-260,H-64,520,44);
+    ctx.fillStyle='#ff6fa8'; ctx.font='14px monospace'; ctx.textAlign='center';
+    ctx.fillText('DISFIGURED CYBER-LOBSTER',W/2,H-44);
+    ctx.fillStyle='rgba(255,255,255,.12)'; ctx.fillRect(W/2-240,H-36,480,12);
+    ctx.fillStyle='#ff3b6b'; ctx.fillRect(W/2-240,H-36,480*(boss.hp/boss.maxHp),12);
+    ctx.textAlign='left';
+  }
+}
+function drawBanner(){
+  const a=clamp(bannerTimer/20,0,1);
+  ctx.globalAlpha=a;
+  ctx.textAlign='center';
+  ctx.font='bold 30px monospace';
+  ctx.fillStyle='rgba(0,0,0,.6)'; ctx.fillText(bannerText,W/2+2,152);
+  ctx.fillStyle='#7df9ff'; ctx.fillText(bannerText,W/2,150);
+  ctx.textAlign='left'; ctx.globalAlpha=1;
+}
+function overlay(alpha){ ctx.fillStyle='rgba(3,4,14,'+alpha+')'; ctx.fillRect(0,0,W,H); }
+function titleText(txt,y,size=58){
+  ctx.textAlign='center'; ctx.font='bold '+size+'px monospace';
+  ctx.fillStyle='rgba(255,40,140,.5)'; ctx.fillText(txt,W/2+3,y+3);
+  ctx.fillStyle='#7df9ff'; ctx.fillText(txt,W/2,y);
+  ctx.textAlign='left';
+}
+function drawStartScreen(){
+  overlay(0.72);
+  titleText('HERMES',230,72);
+  titleText('SHORELINE GLITCH',296,44);
+  ctx.textAlign='center'; ctx.fillStyle='#ffd166'; ctx.font='16px monospace';
+  ctx.fillText('A tiny hooded agent. A chaotic digital shoreline.',375);
+  ctx.fillText('One very angry cyber-lobster.',402);
+  ctx.fillStyle='#b9c6ff'; ctx.font='14px monospace';
+  ctx.fillText('MOVE  ← → / A D      JUMP  SPACE / W',470);
+  ctx.fillText('SHOOT  J / LEFT CLICK      RESTART  R',498);
+  ctx.fillStyle = Math.sin(time*0.08)>0 ? '#39ff88' : '#1f9c60';
+  ctx.font='bold 22px monospace'; ctx.fillText('PRESS ENTER TO START',570);
+  ctx.textAlign='left';
+}
+function drawOverScreen(){
+  overlay(0.78);
+  titleText('SIGNAL LOST',290,64);
+  ctx.textAlign='center'; ctx.fillStyle='#ff8ab0'; ctx.font='20px monospace';
+  ctx.fillText('The shoreline consumed the agent.',350);
+  ctx.fillStyle='#ffe66d'; ctx.fillText('SCORE '+score+'   TOKENS '+tokenCount,392);
+  ctx.fillStyle = Math.sin(time*0.08)>0 ? '#7df9ff' : '#3a8a9a';
+  ctx.font='bold 20px monospace'; ctx.fillText('PRESS R TO REBOOT',460);
+  ctx.textAlign='left';
+}
+function drawWinScreen(){
+  overlay(0.78);
+  titleText('SYSTEM PURGED',280,60);
+  ctx.textAlign='center'; ctx.fillStyle='#39ff88'; ctx.font='20px monospace';
+  ctx.fillText('The cyber-lobster has been deleted.',340);
+  ctx.fillStyle='#ffe66d'; ctx.font='22px monospace';
+  ctx.fillText('FINAL SCORE '+score,392);
+  ctx.fillStyle='#b9c6ff'; ctx.font='16px monospace';
+  ctx.fillText('Tokens collected: '+tokenCount,422);
+  ctx.fillStyle = Math.sin(time*0.08)>0 ? '#7df9ff' : '#3a8a9a';
+  ctx.font='bold 20px monospace'; ctx.fillText('PRESS R TO PLAY AGAIN',484);
+  ctx.textAlign='left';
+}
+
+/* ============================================================
+   MAIN LOOP
+   ============================================================ */
+function loop(t){
+  if (!last) last = t;
+  dt = clamp((t-last)/16.667, 0, 2);
+  last = t;
+  update();
+  render();
+  requestAnimationFrame(loop);
+}
+buildLevel();
+player = makePlayer();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
