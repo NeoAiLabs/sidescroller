@@ -1,0 +1,833 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hermes // Last Prompt — GPT-6.2 Astra</title>
+<style>
+  :root { color-scheme: dark; --ink: #d7fff1; --sea: #071323; --mint: #58ffcf; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    display: grid; place-content: center; justify-items: center; gap: 10px;
+    min-height: 100dvh; padding: 12px;
+    background: radial-gradient(ellipse at 50% 115%, #14334a 0%, #0b192c 38%, #050b17 82%);
+    color: var(--ink); font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .cabinet { width: min(1280px, calc((100dvh - 58px) * 16 / 9), calc(100vw - 24px)); }
+  canvas {
+    display: block; width: 100%; height: auto; aspect-ratio: 16 / 9;
+    border: 2px solid #397b81; border-radius: 6px;
+    box-shadow: 0 0 0 5px #071521, 0 0 0 6px #214859, 0 28px 80px #000b, 0 0 54px #2afec022;
+    background: #081425; image-rendering: auto; cursor: crosshair; touch-action: none;
+  }
+  .caption { margin: 0; text-align: center; letter-spacing: .08em; color: #9fc2bf; }
+  .caption b { color: #73f7d4; font-weight: 600; }
+  @media (max-width: 680px) { .caption { font-size: 10px; letter-spacing: 0; } }
+  @media (prefers-reduced-motion: reduce) { canvas { box-shadow: 0 0 0 5px #071521, 0 0 0 6px #214859; } }
+</style>
+</head>
+<body>
+<main class="cabinet" aria-label="Hermes Last Prompt side-scrolling game">
+  <canvas id="game" width="1280" height="720" tabindex="0" aria-label="Hermes Last Prompt. Move with arrows or WASD, jump with Space, shoot with J or left click. Press Enter or click to start.">Your browser needs HTML5 canvas to play.</canvas>
+</main>
+<p class="caption"><b>MOVE</b> A/D or ←/→ &nbsp;·&nbsp; <b>JUMP</b> SPACE / W / ↑ (twice for double jump) &nbsp;·&nbsp; <b>SHOOT</b> J / CLICK &nbsp;·&nbsp; <b>PAUSE</b> P</p>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = 1280, H = 720, WORLD = 8000, FLOOR = 590;
+  const GRAVITY = 1850, MAX_HP = 5;
+  const grounds = [
+    { x: 0, w: 1360 }, { x: 1515, w: 1235 },
+    { x: 2910, w: 1020 }, { x: 4085, w: WORLD - 4085 }
+  ];
+  const ledges = [
+    [410, 474, 160], [780, 430, 175], [1205, 495, 145], [1442, 518, 94],
+    [1760, 488, 152], [2130, 441, 160], [2530, 492, 175], [2790, 516, 105],
+    [3150, 482, 155], [3510, 434, 166], [3860, 509, 105],
+    [4300, 479, 165], [4670, 429, 165], [5060, 491, 155],
+    [5440, 436, 170], [5835, 482, 175], [6210, 455, 124]
+  ].map(([x, y, w]) => ({x, y, w, h: 20}));
+  const checkpoints = [950, 3310, 6070].map(x => ({x, active: false}));
+  const keys = new Set();
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const stars = Array.from({length: 300}, (_, i) => ({
+    x: hash(i * 27 + 9) * 9000, y: 20 + hash(i * 43 + 3) * 340,
+    r: hash(i * 17 + 12) > .87 ? 2 : 1, a: .23 + hash(i * 53 + 4) * .55
+  }));
+  let state = 'start', player, enemies, tokens, bolts, hostile, warnings, particles, boss;
+  let score = 0, collected = 0, camera = 0, time = 0, shake = 0, flash = 0;
+  let lastCheckpoint = 110, arena = false, message = '', messageTimer = 0;
+  let jumpBuffer = 0, shootHeld = false, lastFrame = 0, accumulator = 0;
+
+  function hash(n) { const v = Math.sin(n * 127.1 + 91.7) * 43758.5453; return v - Math.floor(v); }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function overlap(a, b) { return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+  function box(e) { return {x: e.x, y: e.y, w: e.w, h: e.h}; }
+  function visible(x, w = 0) { return x + w > camera - 120 && x < camera + W + 120; }
+  function rounded(x, y, w, h, r, fill, stroke, line = 1) {
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, r);
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.lineWidth = line; ctx.strokeStyle = stroke; ctx.stroke(); }
+  }
+  function poly(points, fill, stroke, line = 1) {
+    ctx.beginPath(); ctx.moveTo(points[0][0], points[0][1]);
+    for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.lineWidth = line; ctx.strokeStyle = stroke; ctx.stroke(); }
+  }
+  function text(value, x, y, size, color = '#d7fff1', align = 'left', font = 'ui-monospace, Menlo, Consolas, monospace') {
+    ctx.fillStyle = color; ctx.font = `700 ${size}px ${font}`;
+    ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillText(value, x, y);
+  }
+  function announce(value, duration = 2.5) { message = value; messageTimer = duration; }
+
+  // A fresh run preserves no enemies or upgrades from the last attempt.
+  function initWorld() {
+    player = {x: 110, y: FLOOR - 48, w: 34, h: 48, vx: 0, vy: 0,
+      hp: MAX_HP, face: 1, grounded: true, coyote: .1, airJump: true,
+      invuln: 0, cooldown: 0, walk: 0};
+    enemies = [];
+    const shells = [590, 1085, 1795, 2325, 3240, 3645, 4430, 4990, 5525, 6180];
+    const terminals = [1940, 3435, 4730, 5630];
+    const bubbles = [1270, 2620, 3820, 5200, 6340];
+    shells.forEach((x, i) => enemies.push({kind:'shell', x, y:FLOOR - 32, w:42, h:32,
+      home:x, patrol: i % 2 ? 74 : 95, dir:i % 2 ? -1 : 1, speed:55 + i % 3 * 11, alive:true, phase:i}));
+    terminals.forEach((x, i) => enemies.push({kind:'terminal', x, y:FLOOR - 61, w:47, h:61,
+      home:x, patrol:43, dir:i % 2 ? 1 : -1, speed:24, attack:1.3 + i * .29, alive:true, phase:i}));
+    bubbles.forEach((x, i) => enemies.push({kind:'error', x, y:410, w:40, h:40,
+      home:x, baseY:400 - (i % 2) * 35, alive:true, phase:i * 2.1}));
+    tokens = [];
+    for (let x = 245; x < 6420; x += 148) {
+      if (grounds.some(g => x > g.x + 40 && x < g.x + g.w - 35))
+        tokens.push({x, y:552, taken:false});
+    }
+    ledges.forEach((p, i) => {
+      if (i % 2 === 0) for (let k = 0; k < 3; k++)
+        tokens.push({x:p.x + 36 + k * 39, y:p.y - 26, taken:false});
+    });
+    [1430, 1490, 2785, 2850, 3960, 4025].forEach((x, i) =>
+      tokens.push({x, y:475 - (i % 2) * 32, taken:false}));
+    checkpoints.forEach(c => c.active = false);
+    bolts = []; hostile = []; warnings = []; particles = [];
+    boss = {x:7450, y:563, hp:18, maxHp:18, active:false, alive:true,
+      attack:1.5, hitFlash:0, phase:0};
+    score = 0; collected = 0; camera = 0; time = 0; shake = 0; flash = 0;
+    lastCheckpoint = 110; arena = false; message = ''; messageTimer = 0;
+    jumpBuffer = 0; shootHeld = false; keys.clear();
+  }
+  function startGame() { initWorld(); state = 'playing'; canvas.focus(); announce('FOLLOW THE SIGNAL  →', 2.5); }
+  initWorld();
+
+  // Keyboard, pointer and focus handling; the browser must not scroll on game keys.
+  const gameKeys = new Set(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space','KeyA','KeyD','KeyW','KeyS','KeyJ','KeyP','KeyR','Enter']);
+  window.addEventListener('keydown', e => {
+    if (gameKeys.has(e.code)) e.preventDefault();
+    if (e.code === 'KeyR' && (state === 'win' || state === 'gameover')) { startGame(); return; }
+    if (e.code === 'KeyP' || (e.code === 'Escape' && state === 'paused')) {
+      if (state === 'playing') { state = 'paused'; keys.clear(); shootHeld = false; }
+      else if (state === 'paused') { state = 'playing'; lastFrame = performance.now(); }
+      return;
+    }
+    if (state === 'start' && ['Enter','Space','KeyJ'].includes(e.code)) { startGame(); return; }
+    if (state === 'paused' && ['Enter','Space'].includes(e.code)) { state = 'playing'; lastFrame = performance.now(); return; }
+    if (state !== 'playing') return;
+    keys.add(e.code);
+    if (!e.repeat && ['Space','ArrowUp','KeyW'].includes(e.code)) jumpBuffer = .14;
+    if (e.code === 'KeyJ') shootHeld = true;
+  });
+  window.addEventListener('keyup', e => {
+    keys.delete(e.code);
+    if (e.code === 'KeyJ') shootHeld = false;
+    if (['Space','ArrowUp','KeyW'].includes(e.code) && player && player.vy < -280)
+      player.vy *= .55; // Variable jump height for short taps.
+  });
+  canvas.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault(); canvas.focus();
+    if (state === 'start') startGame();
+    else if (state === 'playing') { shootHeld = true; shoot(); }
+    else if (state === 'paused') state = 'playing';
+  });
+  window.addEventListener('pointerup', () => shootHeld = false);
+  window.addEventListener('blur', () => {
+    keys.clear(); shootHeld = false;
+    if (state === 'playing') state = 'paused';
+  });
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  function burst(x, y, color, count = 10, strength = 170) {
+    if (reducedMotion) count = Math.ceil(count / 2);
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2 + Math.random() * .4;
+      const speed = strength * (.35 + Math.random() * .7);
+      particles.push({x, y, vx:Math.cos(angle)*speed, vy:Math.sin(angle)*speed,
+        life:.25 + Math.random() * .35, max:.6, color, size:2 + Math.random()*4});
+    }
+  }
+  function shoot() {
+    if (state !== 'playing' || player.cooldown > 0) return;
+    const dir = player.face;
+    bolts.push({x:player.x + (dir === 1 ? player.w - 2 : -17), y:player.y + 25,
+      w:18, h:7, vx:dir * 830, life:1.25});
+    player.cooldown = .17;
+    burst(player.x + (dir === 1 ? 34 : 0), player.y + 28, '#62ffe6', 3, 65);
+  }
+  function hurt(sourceX) {
+    if (player.invuln > 0 || state !== 'playing') return;
+    player.hp--;
+    shake = Math.max(shake, 8); flash = .18;
+    burst(player.x + 17, player.y + 23, '#ff749a', 15, 215);
+    if (player.hp <= 0) { player.hp = 0; state = 'gameover'; return; }
+    player.invuln = 1.35;
+    player.vx = player.x < sourceX ? -270 : 270;
+    player.vy = -360;
+  }
+  function fallIntoGap() {
+    player.hp--;
+    shake = 10; flash = .27;
+    burst(player.x + 17, FLOOR + 34, '#70eaff', 18, 250);
+    if (player.hp <= 0) { player.hp = 0; state = 'gameover'; return; }
+    // A fall costs one heart but returns to the most recent activated flag.
+    player.x = lastCheckpoint;
+    player.y = FLOOR - player.h - 2;
+    player.vx = player.vy = 0;
+    player.invuln = 1.8;
+    player.airJump = true;
+    player.grounded = false;
+    camera = clamp(player.x - W * .35, 0, WORLD - W);
+    announce('SIGNAL RESTORED  ·  -1 HEART', 1.5);
+  }
+  function enemyBounds(e) { return {x:e.x + 3, y:e.y + 3, w:e.w - 6, h:e.h - 3}; }
+  function bossBounds() { return {x:boss.x - 104, y:boss.y - 139, w:214, h:162}; }
+
+  // Fixed-step physics avoids tunneling and fast-forward after a background tab resumes.
+  function update(dt) {
+    time += dt;
+    player.invuln = Math.max(0, player.invuln - dt);
+    player.cooldown = Math.max(0, player.cooldown - dt);
+    boss.hitFlash = Math.max(0, boss.hitFlash - dt);
+    shake = Math.max(0, shake - dt * 22);
+    flash = Math.max(0, flash - dt);
+    messageTimer = Math.max(0, messageTimer - dt);
+    jumpBuffer = Math.max(0, jumpBuffer - dt);
+    if (shootHeld || keys.has('KeyJ')) shoot();
+
+    // Smooth, responsive horizontal movement; coyote time and an air jump
+    // make the shoreline's gaps forgiving without removing their danger.
+    const axis = (keys.has('ArrowRight') || keys.has('KeyD') ? 1 : 0)
+               - (keys.has('ArrowLeft') || keys.has('KeyA') ? 1 : 0);
+    if (axis) {
+      player.vx += axis * 2650 * dt;
+      player.vx = clamp(player.vx, -345, 345);
+      player.face = axis;
+    } else {
+      const decel = 2250 * dt;
+      player.vx = Math.abs(player.vx) <= decel ? 0 : player.vx - Math.sign(player.vx) * decel;
+    }
+    player.coyote = player.grounded ? .105 : Math.max(0, player.coyote - dt);
+    if (jumpBuffer > 0 && (player.coyote > 0 || player.airJump)) {
+      const first = player.coyote > 0;
+      player.vy = first ? -745 : -660;
+      if (!first) { player.airJump = false; burst(player.x + 17, player.y + 43, '#85eaff', 9, 110); }
+      else burst(player.x + 17, player.y + 48, '#fcd789', 6, 95);
+      player.grounded = false; player.coyote = 0; jumpBuffer = 0;
+    }
+    player.walk += Math.abs(player.vx) * dt / 23;
+    player.x = clamp(player.x + player.vx * dt, arena ? 6510 : 0, WORLD - player.w - 30);
+    player.vy = Math.min(1080, player.vy + GRAVITY * dt);
+    const oldBottom = player.y + player.h;
+    player.y += player.vy * dt;
+    player.grounded = false;
+    if (player.vy >= 0) {
+      let landing = Infinity;
+      for (const g of grounds) {
+        if (player.x + player.w > g.x + 3 && player.x < g.x + g.w - 3
+          && oldBottom <= FLOOR + 10 && player.y + player.h >= FLOOR)
+          landing = Math.min(landing, FLOOR);
+      }
+      for (const p of ledges) {
+        if (player.x + player.w > p.x + 5 && player.x < p.x + p.w - 5
+          && oldBottom <= p.y + 8 && player.y + player.h >= p.y)
+          landing = Math.min(landing, p.y);
+      }
+      if (landing < Infinity) {
+        player.y = landing - player.h; player.vy = 0;
+        player.grounded = true; player.airJump = true;
+      }
+    }
+    if (player.y > H + 100) fallIntoGap();
+    if (state !== 'playing') return;
+
+    for (const c of checkpoints) {
+      if (!c.active && player.x + 17 >= c.x) {
+        c.active = true; lastCheckpoint = c.x + 25;
+        player.hp = Math.min(MAX_HP, player.hp + 1);
+        score += 150; burst(c.x, FLOOR - 75, '#69ffd2', 22, 220);
+        announce('CHECKPOINT SYNCED  ·  +1 HEART', 2.3);
+      }
+    }
+    for (const coin of tokens) {
+      if (!coin.taken && Math.abs(coin.x - (player.x + 17)) < 27
+        && Math.abs(coin.y - (player.y + 24)) < 36) {
+        coin.taken = true; collected++; score += 25;
+        burst(coin.x, coin.y, '#ffe08e', 7, 120);
+      }
+    }
+
+    for (const e of enemies) {
+      if (!e.alive) continue;
+      if (e.kind === 'error') {
+        e.x = e.home + Math.sin(time * 1.45 + e.phase) * 70;
+        e.y = e.baseY + Math.sin(time * 2.1 + e.phase) * 25;
+      } else {
+        e.x += e.speed * e.dir * dt;
+        if (Math.abs(e.x - e.home) > e.patrol) {
+          e.x = clamp(e.x, e.home - e.patrol, e.home + e.patrol);
+          e.dir *= -1;
+        }
+        if (e.kind === 'terminal') {
+          e.attack -= dt;
+          if (e.attack <= 0 && Math.abs(e.x - player.x) < 490) {
+            e.attack = 2.3 + hash(e.home + Math.floor(time)) * .7;
+            const sx = e.x + 23, sy = e.y + 28;
+            const dx = player.x + 17 - sx, dy = player.y + 24 - sy;
+            const len = Math.hypot(dx, dy) || 1;
+            hostile.push({kind:'packet', x:sx, y:sy, vx:dx/len*270, vy:dy/len*270,
+              r:10, life:3.2});
+          }
+        }
+      }
+      if (overlap(box(player), enemyBounds(e))) hurt(e.x + e.w / 2);
+    }
+
+    if (!arena && player.x >= 6590) {
+      arena = true; boss.active = true; lastCheckpoint = 6550;
+      player.hp = Math.min(MAX_HP, player.hp + 1);
+      shake = 10; announce('ROOT REEF  //  UNAUTHORIZED SHELL', 3);
+    }
+    if (boss.active && boss.alive) {
+      boss.phase += dt;
+      boss.x = 7400 + Math.sin(boss.phase * 1.05) * 88;
+      boss.y = 558 + Math.sin(boss.phase * 2.1) * 12;
+      boss.attack -= dt;
+      if (boss.attack <= 0) {
+        const rage = 1 - boss.hp / boss.maxHp;
+        boss.attack = 1.55 - rage * .48;
+        const target = clamp(player.x + 17 + player.vx * .42, 6600, 7860);
+        warnings.push({x:target, timer:.53});
+        if (rage > .48) warnings.push({x:clamp(target + (Math.random() > .5 ? 88 : -88), 6600, 7860), timer:.72});
+      }
+      if (overlap(box(player), bossBounds())) hurt(boss.x);
+    }
+    for (let i = warnings.length - 1; i >= 0; i--) {
+      const a = warnings[i]; a.timer -= dt;
+      if (a.timer <= 0) {
+        hostile.push({kind:'glitch', x:a.x, y:105, vx:Math.sin(time*4)*25, vy:100,
+          ay:650, r:19, life:3});
+        warnings.splice(i, 1);
+      }
+    }
+
+    for (let i = bolts.length - 1; i >= 0; i--) {
+      const b = bolts[i]; b.x += b.vx * dt; b.life -= dt;
+      if (b.life <= 0 || b.x < 0 || b.x > WORLD) { bolts.splice(i,1); continue; }
+      let hit = false;
+      for (const e of enemies) {
+        if (e.alive && overlap(b, enemyBounds(e))) {
+          e.alive = false; score += e.kind === 'terminal' ? 150 : 100;
+          burst(e.x + e.w/2, e.y + e.h/2, e.kind === 'shell' ? '#ffad87' : '#ad8bff', 17, 200);
+          hit = true; break;
+        }
+      }
+      if (!hit && boss.active && boss.alive && overlap(b, bossBounds())) {
+        boss.hp--; boss.hitFlash = .12; shake = Math.max(shake, 3);
+        burst(b.x, b.y, '#ffb17b', 7, 125); hit = true;
+        if (boss.hp <= 0) {
+          boss.hp = 0; boss.alive = false; score += 2500;
+          burst(boss.x, boss.y - 70, '#ffb887', 56, 340);
+          burst(boss.x - 95, boss.y - 85, '#7cffe6', 35, 260);
+          shake = 19; state = 'win';
+        }
+      }
+      if (!hit) {
+        for (let j = hostile.length - 1; j >= 0; j--) {
+          const p = hostile[j];
+          if (Math.abs(b.x + 9 - p.x) < p.r + 10 && Math.abs(b.y + 3 - p.y) < p.r + 8) {
+            burst(p.x, p.y, '#ad8bff', 8, 120); hostile.splice(j,1);
+            score += 10; hit = true; break;
+          }
+        }
+      }
+      if (hit) bolts.splice(i,1);
+    }
+    for (let i = hostile.length - 1; i >= 0; i--) {
+      const p = hostile[i];
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.vy += (p.ay || 0) * dt; p.life -= dt;
+      if (p.life <= 0 || p.y > FLOOR - p.r + 2 || p.x < -20 || p.x > WORLD + 20) {
+        if (p.kind === 'glitch' && p.y >= FLOOR - p.r) burst(p.x, FLOOR - 2, '#b38cff', 8, 90);
+        hostile.splice(i,1); continue;
+      }
+      if (player.x < p.x + p.r && player.x + player.w > p.x - p.r &&
+          player.y < p.y + p.r && player.y + player.h > p.y - p.r) {
+        hurt(p.x); hostile.splice(i,1);
+      }
+    }
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i]; p.x += p.vx*dt; p.y += p.vy*dt;
+      p.vy += 260*dt; p.life -= dt;
+      if (p.life <= 0) particles.splice(i,1);
+    }
+    const desired = clamp(player.x - W * .35, 0, WORLD - W);
+    camera += (desired - camera) * (1 - Math.exp(-8 * dt));
+  }
+
+  // The backdrop has three depths: stars, a drowned server skyline, and
+  // shore-side terminals. Each scrolls at a different fraction of the camera.
+  function drawBackdrop() {
+    const sky = ctx.createLinearGradient(0,0,0,H);
+    sky.addColorStop(0,'#0a102d'); sky.addColorStop(.47,'#193457');
+    sky.addColorStop(.75,'#215269'); sky.addColorStop(1,'#15334a');
+    ctx.fillStyle = sky; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle = '#2a667322'; ctx.fillRect(0,350,W,245);
+    for (const s of stars) {
+      const sx = s.x - camera * .13;
+      if (sx < -5 || sx > W + 5) continue;
+      ctx.globalAlpha = s.a * (.8 + .2 * Math.sin(time*2 + s.x));
+      ctx.fillStyle = '#cbfff5'; ctx.fillRect(sx,s.y,s.r,s.r);
+    }
+    ctx.globalAlpha = 1;
+    const moonX = 1020 - camera * .08;
+    if (moonX > -130 && moonX < W+130) {
+      ctx.fillStyle = '#84f8df1d'; ctx.beginPath(); ctx.arc(moonX,145,87,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#92fbe8'; ctx.beginPath(); ctx.arc(moonX,145,48,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#133956'; ctx.fillRect(moonX-55,147,112,7);
+      ctx.fillRect(moonX-45,160,90,4);
+    }
+    ctx.fillStyle = '#54bbbd22'; ctx.fillRect(0,363,W,5);
+    for (let i = Math.floor(camera*.22/98)-2; i < Math.ceil((camera*.22+W)/98)+2; i++) {
+      const x = i*98-camera*.22, height = 70+hash(i+31)*127;
+      ctx.fillStyle = i%3===0 ? '#142c4a' : '#183a53';
+      ctx.fillRect(x,373-height,70+hash(i+5)*37,height);
+      ctx.fillStyle = '#41d9c64a';
+      for (let row=0; row<4; row++) for (let col=0; col<3; col++)
+        if (hash(i*37+row*11+col)> .35) ctx.fillRect(x+12+col*17,390-height+row*18,5,3);
+      ctx.fillStyle = '#6bcece55'; ctx.fillRect(x+14,370-height,33,2);
+    }
+    // Repeating ocean scanlines and wave crests remain visible through the gaps.
+    ctx.fillStyle = '#174d67'; ctx.fillRect(0,382,W,H-382);
+    ctx.fillStyle = '#23768b';
+    for (let y=405; y<690; y+=33) {
+      ctx.globalAlpha = .18 + (y-400)/1400;
+      for (let i=-1; i<13; i++) {
+        const x = i*126 - (camera*.39 + y*3)%126;
+        ctx.fillRect(x,y+Math.sin(time*1.4+i+y)*3,58,2);
+        ctx.fillRect(x+70,y+10,26,2);
+      }
+    }
+    ctx.globalAlpha = 1;
+    for (let i = Math.floor(camera*.48/250)-2; i < Math.ceil((camera*.48+W)/250)+2; i++) {
+      const x=i*250-camera*.48, tall=65+hash(i*11+2)*90;
+      if (i%3===0) {
+        // Pixel palm with fiber-optic fronds.
+        ctx.strokeStyle='#13364c'; ctx.lineWidth=11;
+        ctx.beginPath(); ctx.moveTo(x+25,435); ctx.quadraticCurveTo(x+34,400,x+20,395-tall*.55); ctx.stroke();
+        ctx.strokeStyle='#45c6a787'; ctx.lineWidth=4;
+        for (let k=-2;k<=2;k++) {
+          ctx.beginPath(); ctx.moveTo(x+20,395-tall*.55);
+          ctx.quadraticCurveTo(x+20+k*25,372-tall*.55,x+20+k*37,390-tall*.55+Math.abs(k)*8); ctx.stroke();
+        }
+      } else {
+        ctx.fillStyle='#102d45'; rounded(x,429-tall,57,tall+18,4,'#102d45','#438d963f');
+        ctx.fillStyle='#5bf0c25c';
+        for (let j=0;j<4;j++) ctx.fillRect(x+9,443-tall+j*18,39,3);
+        ctx.fillStyle='#fdbb9c88'; ctx.fillRect(x+42,435-tall,5,5);
+      }
+    }
+    ctx.fillStyle='#65f7c822'; ctx.fillRect(0,455,W,2);
+  }
+  function drawGround() {
+    for (const g of grounds) {
+      if (!visible(g.x,g.w)) continue;
+      const x=g.x-camera;
+      ctx.fillStyle='#102c3e'; ctx.fillRect(x,FLOOR,g.w,H-FLOOR);
+      ctx.fillStyle='#2b4b54'; ctx.fillRect(x,FLOOR+8,g.w,14);
+      ctx.fillStyle='#c5b479'; ctx.fillRect(x,FLOOR,g.w,6);
+      ctx.fillStyle='#e8d496'; ctx.fillRect(x,FLOOR,g.w,2);
+      ctx.fillStyle='#2ec6ae55'; ctx.fillRect(x,FLOOR+29,g.w,3);
+      for (let j=Math.max(0,Math.floor((camera-g.x)/53)); j < Math.min(Math.ceil(g.w/53),Math.ceil((camera+W-g.x)/53)+1); j++) {
+        const px=x+j*53;
+        ctx.fillStyle=j%3===0?'#72e6c952':'#759f9b49';
+        ctx.fillRect(px+9,FLOOR+15,14,2); ctx.fillRect(px+23,FLOOR+16,2,14);
+        ctx.fillRect(px+24,FLOOR+29,10,2);
+        ctx.fillStyle='#f5d9948a'; ctx.fillRect(px+33,FLOOR+4,3,2);
+        if (j%4===1) {
+          ctx.strokeStyle='#5dd6c868'; ctx.lineWidth=2;
+          ctx.beginPath(); ctx.moveTo(px+13,FLOOR+44); ctx.lineTo(px+13,FLOOR+62);
+          ctx.lineTo(px+29,FLOOR+62); ctx.stroke();
+          ctx.fillStyle='#a3fff1'; ctx.fillRect(px+27,FLOOR+60,4,4);
+        }
+      }
+    }
+    for (const p of ledges) {
+      if (!visible(p.x,p.w)) continue;
+      const x=p.x-camera;
+      rounded(x,p.y,p.w,p.h,4,'#24475a','#69e6d2',2);
+      ctx.fillStyle='#f4cc88'; ctx.fillRect(x+5,p.y+3,p.w-10,3);
+      ctx.fillStyle='#0c273c'; ctx.fillRect(x+15,p.y+14,p.w-30,6);
+      ctx.fillStyle='#75c8b2';
+      for (let j=20;j<p.w-15;j+=29) ctx.fillRect(x+j,p.y+11,9,2);
+      ctx.strokeStyle='#2bbca776'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(x+18,p.y+p.h); ctx.lineTo(x+18,p.y+p.h+13);
+      ctx.moveTo(x+p.w-18,p.y+p.h); ctx.lineTo(x+p.w-18,p.y+p.h+13); ctx.stroke();
+    }
+    // In the arena, dark server racks rise out of the sand behind the boss.
+    for (let i=0;i<7;i++) {
+      const wx=6600+i*215;
+      if (!visible(wx,100)) continue;
+      const x=wx-camera;
+      rounded(x,FLOOR-116,92,116,3,'#0e263b','#358f95',2);
+      for (let j=0;j<5;j++) {
+        rounded(x+10,FLOOR-105+j*20,72,15,2,'#173a50','#326a78');
+        ctx.fillStyle=j%2?'#ff91ae':'#63f6cb'; ctx.fillRect(x+68,FLOOR-98+j*20,5,4);
+      }
+    }
+    // Warnings at the edges of actual water gaps.
+    for (const g of grounds.slice(0,-1)) {
+      const edge=g.x+g.w;
+      if (!visible(edge,80)) continue;
+      const x=edge-camera;
+      ctx.fillStyle='#ffb17a'; ctx.fillRect(x-28,FLOOR-13,22,4);
+      ctx.fillStyle='#fbe4a7'; ctx.fillRect(x-22,FLOOR-27,3,16);
+    }
+  }
+  function drawSigns() {
+    const signs = [
+      [315,'CACHE COAST'], [3040,'PACKET PIER'], [5510,'DEAD PORT'], [6650,'ROOT REEF']
+    ];
+    for (const [wx,label] of signs) {
+      if (!visible(wx,180)) continue;
+      const x=wx-camera;
+      ctx.fillStyle='#d9b681'; ctx.fillRect(x+13,FLOOR-94,5,94);
+      rounded(x,FLOOR-113,158,29,3,'#123249','#6af2c2',2);
+      text(label,x+9,FLOOR-98,13,'#f6df9d');
+      ctx.fillStyle='#55eec4'; ctx.fillRect(x+12,FLOOR-118,28,3);
+    }
+  }
+  function drawCheckpoints() {
+    for (const c of checkpoints) {
+      if (!visible(c.x,70)) continue;
+      const x=c.x-camera;
+      const pulse=.5 + .5*Math.sin(time*4);
+      ctx.fillStyle=c.active?'#60ffd1':'#7db8a5';
+      ctx.fillRect(x,FLOOR-106,5,106);
+      poly([[x+4,FLOOR-105],[x+55,FLOOR-88],[x+4,FLOOR-70]],
+        c.active?'#70fbd5':'#586f81','#d8fff2',2);
+      if (c.active) {
+        ctx.globalAlpha=.14+pulse*.18; ctx.fillStyle='#78ffd9';
+        ctx.fillRect(x-9,FLOOR-102,23,102); ctx.globalAlpha=1;
+      }
+      rounded(x-18,FLOOR-18,41,18,3,'#173a49','#83cfaa');
+      text(c.active?'✓':'◇',x+20,FLOOR-90,19,c.active?'#113a40':'#d9fbc9','center');
+    }
+  }
+  function drawTokens() {
+    for (const t of tokens) {
+      if (t.taken || !visible(t.x,20)) continue;
+      const x=t.x-camera, y=t.y+Math.sin(time*3+t.x*.1)*4;
+      ctx.globalAlpha=.22; ctx.fillStyle='#ffdb86';
+      ctx.beginPath(); ctx.arc(x,y,18,0,Math.PI*2); ctx.fill(); ctx.globalAlpha=1;
+      ctx.fillStyle='#f7c76c'; ctx.beginPath(); ctx.arc(x,y,11,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle='#fff2b1'; ctx.lineWidth=2; ctx.stroke();
+      ctx.fillStyle='#8c6139'; ctx.fillRect(x-3,y-6,6,12);
+      ctx.fillStyle='#ffe9a5'; ctx.fillRect(x-1,y-5,2,10);
+    }
+  }
+  function drawEnemies() {
+    for (const e of enemies) {
+      if (!e.alive || !visible(e.x,e.w)) continue;
+      const x=e.x-camera, y=e.y;
+      ctx.save(); ctx.translate(x+e.w/2,y+e.h/2);
+      if (e.kind==='shell') {
+        ctx.fillStyle='#0b2638'; ctx.fillRect(-16,11,12,5); ctx.fillRect(7,11,12,5);
+        poly([[-22,8],[-16,-3],[-7,-12],[9,-12],[18,-4],[22,9]],'#fa806f','#ffbf93',2);
+        ctx.strokeStyle='#a74462'; ctx.lineWidth=3;
+        for (let k=-2;k<=2;k++) { ctx.beginPath(); ctx.moveTo(0,10); ctx.lineTo(k*7,-9+Math.abs(k)*3); ctx.stroke(); }
+        ctx.fillStyle='#782d4e'; ctx.fillRect(-8,-15,4,7); ctx.fillRect(9,-15,4,7);
+        ctx.fillStyle='#fff3bb'; ctx.fillRect(-9,-18,6,6); ctx.fillRect(8,-18,6,6);
+        ctx.fillStyle='#122c42'; ctx.fillRect(-6,-16,2,3); ctx.fillRect(10,-16,2,3);
+      } else if (e.kind==='terminal') {
+        ctx.fillStyle='#233c5e'; ctx.fillRect(-23,-30,46,49);
+        ctx.strokeStyle='#78a6c8'; ctx.lineWidth=2; ctx.strokeRect(-21,-29,42,45);
+        ctx.fillStyle='#0a202f'; ctx.fillRect(-16,-23,32,29);
+        ctx.fillStyle='#76ffbe'; text('>_',-12,-10,17,'#76ffbe');
+        ctx.fillStyle='#ff8ca6'; ctx.fillRect(15,11,4,4);
+        ctx.fillStyle='#557488'; ctx.fillRect(-16,19,9,12); ctx.fillRect(8,19,9,12);
+        ctx.fillStyle='#91abbb'; ctx.fillRect(-23,-30,13,3); ctx.fillRect(9,-30,14,3);
+      } else {
+        ctx.rotate(Math.sin(time*2+e.phase)*.14);
+        ctx.fillStyle='#a794ff3b'; ctx.beginPath(); ctx.arc(0,0,24,0,Math.PI*2); ctx.fill();
+        ctx.fillStyle='#8560cb'; ctx.beginPath(); ctx.arc(0,0,19,0,Math.PI*2); ctx.fill();
+        ctx.strokeStyle='#d8bdff'; ctx.lineWidth=2; ctx.stroke();
+        ctx.fillStyle='#f3ddff'; text('!',0,-1,23,'#f3ddff','center');
+        ctx.fillRect(-21,-21,7,4); ctx.fillRect(15,14,11,3);
+      }
+      ctx.restore();
+    }
+  }
+  function drawPlayer() {
+    const x=player.x-camera, y=player.y;
+    if (player.invuln>0 && Math.floor(time*15)%2===0) return;
+    ctx.save(); ctx.translate(Math.round(x+17),Math.round(y+24));
+    ctx.scale(player.face,1);
+    const stride=player.grounded ? Math.sin(player.walk)*3 : 1;
+    // Cape, boots, tiny terminal hand and a deep hood with two bright eyes.
+    poly([[-11,-3],[-25,8+Math.sin(time*11)*3],[-17,21],[-5,15]],'#ef7b94','#ffb6a2',2);
+    ctx.fillStyle='#193346'; ctx.fillRect(-10,13,8,10+stride); ctx.fillRect(4,13,8,10-stride);
+    ctx.fillStyle='#e9bf91'; ctx.fillRect(-12,21+stride,12,4); ctx.fillRect(3,21-stride,12,4);
+    poly([[-15,-9],[-13,-19],[-4,-25],[9,-22],[16,-10],[14,8],[9,17],[-12,17]],'#254357','#8dc5bd',2);
+    poly([[-15,-12],[-12,-22],[-3,-27],[10,-24],[17,-12],[10,1],[-10,1]],'#354b60','#b8d6c6',2);
+    rounded(-10,-17,22,15,4,'#081d2d','#7be3c9',1.5);
+    ctx.fillStyle='#79ffe0'; ctx.fillRect(-6,-11,4,4); ctx.fillRect(4,-11,4,4);
+    ctx.fillStyle='#8dffee77'; ctx.fillRect(-7,-12,6,6); ctx.fillRect(3,-12,6,6);
+    ctx.fillStyle='#d6b68f'; ctx.fillRect(11,1,7,5);
+    ctx.fillStyle='#5be9cf'; ctx.fillRect(15,-1,12,8);
+    ctx.fillStyle='#143b4a'; ctx.fillRect(25,1,4,4);
+    ctx.fillStyle='#fece91'; ctx.fillRect(-15,-5,3,10);
+    ctx.restore();
+  }
+  function drawBoss() {
+    if (!boss.active || !boss.alive || !visible(boss.x-210,430)) return;
+    const x=boss.x-camera, y=boss.y;
+    ctx.save(); ctx.translate(x,y);
+    const twitch=Math.sin(time*8)*4, claws=Math.sin(boss.phase*4)*12;
+    ctx.globalAlpha=.24; ctx.fillStyle='#080c23';
+    ctx.beginPath(); ctx.ellipse(0,28,185,18,0,0,Math.PI*2); ctx.fill(); ctx.globalAlpha=1;
+    // Articulated legs reach the firing line, so ground-level bolts visibly connect.
+    ctx.strokeStyle='#a65e79'; ctx.lineWidth=12; ctx.lineCap='round';
+    for (const side of [-1,1]) {
+      ctx.beginPath(); ctx.moveTo(side*65,-42);
+      ctx.lineTo(side*98,-10); ctx.lineTo(side*112,20); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(side*47,-24);
+      ctx.lineTo(side*67,8); ctx.lineTo(side*83,22); ctx.stroke();
+    }
+    ctx.lineCap='butt';
+    // Unequal claws: left is a pincer, right is an oversized corrupted clamp.
+    ctx.strokeStyle='#ad5271'; ctx.lineWidth=19;
+    ctx.beginPath(); ctx.moveTo(-68,-77); ctx.lineTo(-128,-83-claws); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(76,-78); ctx.lineTo(138,-93+claws); ctx.stroke();
+    poly([[-119,-91-claws],[-164,-128-claws],[-181,-113-claws],[-170,-74-claws],[-140,-65-claws]],
+      '#ee7482','#ffbd99',4);
+    poly([[-167,-109-claws],[-195,-126-claws],[-184,-93-claws],[-161,-93-claws]],'#f69a8b','#ffcfac',3);
+    poly([[127,-104+claws],[160,-160+claws],[214,-150+claws],[225,-102+claws],[188,-70+claws],[148,-75+claws]],
+      '#b95888','#ffc093',5);
+    poly([[176,-134+claws],[236,-169+claws],[226,-125+claws],[190,-106+claws]],'#fa8d91','#ffd0a0',4);
+    poly([[185,-86+claws],[224,-73+claws],[211,-111+claws],[186,-114+claws]],'#fda484','#ffd0aa',4);
+    ctx.fillStyle='#683d6f'; ctx.fillRect(174,-124+claws,31,7);
+    // Plates are deliberately offset and cracked, as if the sprite were damaged.
+    poly([[-49,-18],[-95,-51],[-97,-98],[-71,-134],[-23,-149],[43,-143],[86,-104],[91,-46],[54,-13]],
+      '#df6985','#ffb39a',5);
+    poly([[-67,-98],[-46,-137],[-8,-146],[27,-122],[11,-86]],'#f18b89','#ffcab0',3);
+    poly([[20,-126],[72,-104],[85,-70],[45,-58],[10,-87]],'#bb5c8a','#f6a7a1',3);
+    poly([[-69,-59],[-33,-79],[3,-59],[44,-68],[74,-38],[41,-16],[-38,-20]],'#b64f78','#ffb196',3);
+    ctx.strokeStyle='#714064'; ctx.lineWidth=4;
+    ctx.beginPath(); ctx.moveTo(-22,-123); ctx.lineTo(-8,-103); ctx.lineTo(12,-100);
+    ctx.moveTo(37,-69); ctx.lineTo(18,-50); ctx.lineTo(28,-32); ctx.stroke();
+    ctx.strokeStyle='#fab59c'; ctx.lineWidth=4;
+    ctx.beginPath(); ctx.moveTo(-30,-137); ctx.quadraticCurveTo(-80,-189,-67,-191+twitch);
+    ctx.moveTo(33,-131); ctx.quadraticCurveTo(43,-180,86,-189-twitch); ctx.stroke();
+    ctx.fillStyle='#ffb77f'; ctx.fillRect(-70,-194+twitch,8,6); ctx.fillRect(83,-192-twitch,9,6);
+    rounded(-51,-105,32,27,5,'#192940','#fbad99',2);
+    rounded(20,-100,36,26,5,'#192940','#fbad99',2);
+    ctx.fillStyle='#7effe7'; ctx.fillRect(-43,-98,15,10); ctx.fillRect(29,-94,16,10);
+    ctx.fillStyle='#dbfff3'; ctx.fillRect(-42,-97,6,5); ctx.fillRect(30,-93,6,5);
+    ctx.fillStyle='#5a364a'; ctx.fillRect(-23,-56,40,5);
+    for (let i=0;i<4;i++) ctx.fillRect(-17+i*10,-51,5,7);
+    // Glitch duplicates flicker at different heights instead of obscuring the silhouette.
+    if (Math.floor(time*9)%5===0 || boss.hitFlash>0) {
+      ctx.globalAlpha=boss.hitFlash>0 ? .85 : .42;
+      ctx.fillStyle=boss.hitFlash>0?'#fff3dd':'#65fff0';
+      ctx.fillRect(-98,-111,81,5); ctx.fillRect(43,-70,72,6);
+      ctx.fillStyle='#fb87dc'; ctx.fillRect(-49,-39,61,4); ctx.fillRect(150,-137,75,4);
+      ctx.globalAlpha=1;
+    }
+    ctx.restore();
+    if (boss.hitFlash>0) {
+      ctx.globalAlpha=.17; ctx.fillStyle='#fff0d9';
+      ctx.fillRect(x-107,y-147,216,153); ctx.globalAlpha=1;
+    }
+  }
+  function drawProjectiles() {
+    for (const a of warnings) {
+      if (!visible(a.x,40)) continue;
+      const x=a.x-camera;
+      ctx.globalAlpha=.45+.25*Math.sin(time*19);
+      ctx.strokeStyle='#ff99d2'; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.ellipse(x,FLOOR-5,26,7,0,0,Math.PI*2); ctx.stroke();
+      ctx.fillStyle='#fc96ce'; text('!',x,FLOOR-33,19,'#fc96ce','center');
+      ctx.globalAlpha=1;
+    }
+    for (const b of bolts) {
+      if (!visible(b.x,20)) continue;
+      const x=b.x-camera;
+      ctx.fillStyle='#77ffe559'; ctx.fillRect(x-5,b.y-5,28,17);
+      ctx.fillStyle='#eaffcc'; ctx.fillRect(x,b.y,18,7);
+      ctx.fillStyle='#61e7e8'; ctx.fillRect(x-6,b.y+2,6,3);
+    }
+    for (const p of hostile) {
+      if (!visible(p.x,40)) continue;
+      const x=p.x-camera;
+      if (p.kind==='glitch') {
+        ctx.fillStyle='#c795fa55'; ctx.beginPath(); ctx.arc(x,p.y,p.r+7,0,Math.PI*2); ctx.fill();
+        ctx.fillStyle='#aa6bdd'; ctx.beginPath(); ctx.arc(x,p.y,p.r,0,Math.PI*2); ctx.fill();
+        ctx.strokeStyle='#f5caff'; ctx.lineWidth=2; ctx.stroke();
+        text('404',x,p.y+1,13,'#fff1e0','center');
+        ctx.fillStyle='#6efad6'; ctx.fillRect(x-24,p.y-19,10,3);
+        ctx.fillStyle='#ff87cb'; ctx.fillRect(x+13,p.y+15,14,3);
+      } else {
+        rounded(x-10,p.y-9,20,18,3,'#f786b8','#ffcedd',2);
+        text('!',x,p.y+1,14,'#552b5d','center');
+      }
+    }
+  }
+  function drawParticles() {
+    for (const p of particles) {
+      if (!visible(p.x,8)) continue;
+      ctx.globalAlpha=clamp(p.life/p.max,0,1);
+      ctx.fillStyle=p.color; ctx.fillRect(p.x-camera,p.y,p.size,p.size);
+    }
+    ctx.globalAlpha=1;
+  }
+  function drawWorld() {
+    ctx.save();
+    if (shake && !reducedMotion) ctx.translate((Math.random()-.5)*shake,(Math.random()-.5)*shake);
+    drawBackdrop(); drawGround(); drawSigns(); drawCheckpoints(); drawTokens();
+    drawEnemies(); drawBoss(); drawProjectiles(); drawPlayer(); drawParticles();
+    ctx.restore();
+    if (flash>0) { ctx.fillStyle=`rgba(255,171,183,${flash*.65})`; ctx.fillRect(0,0,W,H); }
+    // Very faint scanlines give the world a terminal display texture.
+    ctx.fillStyle='#020b1710';
+    for (let y=0;y<H;y+=5) ctx.fillRect(0,y,W,1);
+  }
+
+  function drawHud() {
+    rounded(22,18,382,79,7,'#081b2cde','#63bba8a8',2);
+    text('HERMES // LAST PROMPT',38,40,16,'#b7fff0');
+    text('HP',38,75,14,'#d8e9d9');
+    for (let i=0;i<MAX_HP;i++) {
+      rounded(74+i*40,64,30,20,3,i<player.hp?'#ff8ea3':'#263c50',i<player.hp?'#ffc5a8':'#527076',1.5);
+      if (i<player.hp) ctx.fillStyle='#fff1cc', ctx.fillRect(82+i*40,70,6,3);
+    }
+    rounded(944,18,313,79,7,'#081b2cde','#63bba8a8',2);
+    text('SCORE',963,39,13,'#78dec8');
+    text(String(score).padStart(6,'0'),1239,39,23,'#f5e8b3','right');
+    text('◈ '+String(collected).padStart(2,'0')+' TOKENS',962,74,16,'#ffe3a3');
+    // Progress measures distance until the boss, then the boss's remaining health.
+    rounded(420,25,508,58,6,'#081b2cd9','#65ada2a0',1.5);
+    const progress=arena ? 1 : clamp(player.x/6590,0,1);
+    text(arena?'ROOT REEF // BOSS':'SHORELINE // UPLINK',434,43,13,arena?'#ffa5b9':'#9ae2d0');
+    rounded(434,62,480,10,3,'#1b3447');
+    if (progress>0) rounded(434,62,Math.max(3,480*progress),10,3,arena?'#fa8ea4':'#71efc2');
+    if (arena && boss.alive) {
+      rounded(403,619,474,66,7,'#091524e9','#e780a0',2);
+      text('◈  CORRUPTED LOBSTER  //  ROOT ACCESS',422,639,14,'#ffb3b5');
+      rounded(423,657,434,14,4,'#3e304c');
+      if (boss.hp>0) rounded(423,657,434*boss.hp/boss.maxHp,14,4,'#f18ca0');
+      text(`${boss.hp} / ${boss.maxHp}`,857,644,13,'#ffe5d1','right');
+    }
+    if (messageTimer>0 && state==='playing') {
+      ctx.globalAlpha=Math.min(1,messageTimer*2);
+      rounded(W/2-228,115,456,37,5,'#0b2439e9','#8de6c7',1);
+      text(message,W/2,134,16,'#e6ffe0','center');
+      ctx.globalAlpha=1;
+    }
+    text('P  PAUSE',1247,696,12,'#c4e2cf','right');
+  }
+  function drawOverlay(type) {
+    ctx.fillStyle='#061220d5'; ctx.fillRect(0,0,W,H);
+    if (type==='start') {
+      rounded(169,105,942,507,12,'#0b2035ed','#7ce4c1',2);
+      ctx.fillStyle='#71f5c9'; ctx.fillRect(169,105,180,5);
+      ctx.fillStyle='#fba8ad'; ctx.fillRect(1003,105,108,5);
+      text('TRANSMISSION 001  /  CACHE COAST',222,153,16,'#92e5cb');
+      text('HERMES',218,221,67,'#f5e5ad','left','Trebuchet MS, sans-serif');
+      text('// LAST PROMPT',218,285,37,'#78f6cf');
+      ctx.fillStyle='#81aabb'; ctx.fillRect(222,315,425,2);
+      text('THE SHORE IS CORRUPTED.',222,354,21,'#f5e5d5');
+      text('Reach the root reef. Revoke the lobster.',222,386,17,'#bdd5d8');
+      text('Save your signal at the glowing flags.',222,415,17,'#bdd5d8');
+      rounded(218,462,436,63,6,'#54e7b9','#dbffca',2);
+      text('ENTER / SPACE / CLICK  TO DEPLOY',436,494,18,'#082537','center');
+      text('MOVE  A D / ← →     JUMP  SPACE',222,552,14,'#96bfbf');
+      text('FIRE  J / CLICK     PAUSE  P',222,578,14,'#96bfbf');
+      // A hero portrait rather than a generic start-menu icon.
+      ctx.save(); ctx.translate(856-17*5,350-24*5); ctx.scale(5,5);
+      const savedX=player.x, savedY=player.y, savedCamera=camera;
+      player.x=0; player.y=0; camera=0;
+      drawPlayer(); player.x=savedX; player.y=savedY; camera=savedCamera;
+      ctx.restore();
+      ctx.strokeStyle='#7ff1d177'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(856,350,143,.1,5.9); ctx.stroke();
+      text('HERMES AGENT  //  ONLINE',856,532,14,'#88e3cb','center');
+    } else if (type==='paused') {
+      rounded(362,210,556,283,10,'#0a2035f0','#86e6cf',2);
+      text('SIGNAL HELD',640,281,47,'#f3e5b0','center','Trebuchet MS, sans-serif');
+      text('P / ENTER / CLICK  TO RESUME',640,359,18,'#8af8d5','center');
+      text('The tide can wait.',640,416,16,'#b7d7d4','center');
+    } else {
+      const won=type==='win';
+      rounded(255,145,770,427,10,'#0a2035f0',won?'#85f6c3':'#fa8eaa',2);
+      ctx.fillStyle=won?'#81f7c6':'#f987a6'; ctx.fillRect(255,145,162,5);
+      text(won?'ROOT ACCESS REVOKED':'SIGNAL LOST',640,232,48,
+        won?'#b4ffda':'#ffb1bb','center','Trebuchet MS, sans-serif');
+      text(won?'The cyber-lobster has been debugged.':'The shoreline swallowed the session.',
+        640,296,19,'#e3ddd1','center');
+      text(won?'HERMES AGENT  //  MISSION COMPLETE':'HERMES AGENT  //  SESSION ENDED',
+        640,334,16,won?'#80eecf':'#efa6b5','center');
+      ctx.fillStyle='#44626d'; ctx.fillRect(365,369,550,2);
+      text('SCORE',422,410,16,'#90bdb7','center');
+      text(String(score).padStart(6,'0'),422,452,28,'#f8e3ac','center');
+      text('TOKENS',640,410,16,'#90bdb7','center');
+      text(String(collected),640,452,28,'#f8e3ac','center');
+      text('CHECKPOINTS',850,410,16,'#90bdb7','center');
+      text(String(checkpoints.filter(c=>c.active).length),850,452,28,'#f8e3ac','center');
+      rounded(450,492,380,48,5,won?'#6cf1bd':'#ef90a4');
+      text('PRESS R TO RESTART',640,517,19,'#102939','center');
+    }
+  }
+
+  function frame(stamp) {
+    if (!lastFrame) lastFrame=stamp;
+    const elapsed=Math.min(.05,(stamp-lastFrame)/1000);
+    lastFrame=stamp;
+    if (state==='playing') {
+      accumulator+=elapsed;
+      let steps=0;
+      while (accumulator>=1/60 && steps<4 && state==='playing') {
+        update(1/60); accumulator-=1/60; steps++;
+      }
+    } else {
+      accumulator=0;
+      if (state==='start') time+=elapsed;
+    }
+    drawWorld();
+    if (state!=='start') drawHud();
+    if (state!=='playing') drawOverlay(state);
+    requestAnimationFrame(frame);
+  }
+  // Read-only diagnostics make this self-contained build easy to smoke-test.
+  Object.defineProperty(window,'HERMES_GAME',{
+    value:Object.freeze({get state(){return state;}, get player(){return {...player};},
+      get boss(){return {...boss};}, get camera(){return camera;},
+      get score(){return score;}, get tokens(){return collected;},
+      get checkpoints(){return checkpoints.map(c=>({...c}));}}), writable:false
+  });
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

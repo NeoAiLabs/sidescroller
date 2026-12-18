@@ -1,0 +1,1529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Qwen4-35B-A3B-NVFP4: Digital Shoreline</title>
+  <style>
+    /* Retro-tech page styling. The game itself is drawn entirely on canvas. */
+    :root {
+      color-scheme: dark;
+      --bg: #070816;
+      --panel: rgba(10, 16, 34, 0.92);
+      --cyan: #4dfcff;
+      --pink: #ff4fd8;
+      --lime: #b7ff4d;
+      --amber: #ffd166;
+      --danger: #ff4f6d;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 20% 10%, rgba(77, 252, 255, 0.18), transparent 32%),
+        radial-gradient(circle at 80% 20%, rgba(255, 79, 216, 0.16), transparent 30%),
+        linear-gradient(180deg, #101333 0%, var(--bg) 58%, #03040b 100%);
+      font-family: "Courier New", Courier, monospace;
+      color: #ecffff;
+    }
+
+    #gameShell {
+      position: relative;
+      width: min(96vw, 1180px);
+      aspect-ratio: 16 / 9;
+      border: 3px solid rgba(77, 252, 255, 0.75);
+      border-radius: 18px;
+      overflow: hidden;
+      box-shadow:
+        0 0 28px rgba(77, 252, 255, 0.35),
+        inset 0 0 34px rgba(255, 79, 216, 0.18);
+      background: #050713;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+      cursor: crosshair;
+    }
+
+    #scanlines {
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(255, 255, 255, 0.035) 0,
+        rgba(255, 255, 255, 0.035) 1px,
+        transparent 1px,
+        transparent 4px
+      );
+      mix-blend-mode: screen;
+    }
+  </style>
+</head>
+<body>
+  <div id="gameShell">
+    <canvas id="game" width="960" height="540" aria-label="Qwen4-35B-A3B-NVFP4 side-scrolling game"></canvas>
+    <div id="scanlines"></div>
+  </div>
+
+  <script>
+    "use strict";
+
+    // -------------------------------------------------------------------------
+    // Canvas setup and global constants
+    // -------------------------------------------------------------------------
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+
+    const W = canvas.width;
+    const H = canvas.height;
+
+    const STATE = {
+      START: "start",
+      PLAYING: "playing",
+      GAME_OVER: "game_over",
+      WIN: "win"
+    };
+
+    const GRAVITY = 1750;
+    const PLAYER_SPEED = 285;
+    const JUMP_VELOCITY = -650;
+    const WORLD_WIDTH = 6200;
+    const BOSS_TRIGGER_X = 5480;
+    const BOSS_ARENA_END = 6120;
+
+    let gameState = STATE.START;
+    let lastTime = 0;
+    let elapsed = 0;
+    let cameraX = 0;
+    let score = 0;
+    let tokensCollected = 0;
+    let checkpointIndex = 0;
+    let bossDefeated = false;
+    let shakeTimer = 0;
+    let flashTimer = 0;
+
+    const keys = Object.create(null);
+    const mouse = { x: W / 2, y: H / 2, down: false };
+
+    // Deterministic pseudo-random helper for stable decorative world details.
+    function seededRandom(seed) {
+      let s = seed >>> 0;
+      return function random() {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+    }
+
+    function clamp(value, min, max) {
+      return Math.max(min, Math.min(max, value));
+    }
+
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    function rectsOverlap(a, b) {
+      return a.x < b.x + b.w &&
+             a.x + a.w > b.x &&
+             a.y < b.y + b.h &&
+             a.y + a.h > b.y;
+    }
+
+    function pointInRect(x, y, r) {
+      return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+    }
+
+    // -------------------------------------------------------------------------
+    // Input handling
+    // -------------------------------------------------------------------------
+    window.addEventListener("keydown", (event) => {
+      keys[event.code] = true;
+
+      if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(event.code)) {
+        event.preventDefault();
+      }
+
+      if (event.code === "Enter" && gameState === STATE.START) {
+        startNewRun();
+      }
+
+      if (event.code === "KeyR" && (gameState === STATE.GAME_OVER || gameState === STATE.WIN)) {
+        startNewRun();
+      }
+    });
+
+    window.addEventListener("keyup", (event) => {
+      keys[event.code] = false;
+    });
+
+    canvas.addEventListener("mousemove", (event) => {
+      const rect = canvas.getBoundingClientRect();
+      mouse.x = (event.clientX - rect.left) * (W / rect.width);
+      mouse.y = (event.clientY - rect.top) * (H / rect.height);
+    });
+
+    canvas.addEventListener("mousedown", () => {
+      mouse.down = true;
+      if (gameState === STATE.START) startNewRun();
+    });
+
+    window.addEventListener("mouseup", () => {
+      mouse.down = false;
+    });
+
+    canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+
+    function keyDown(...codes) {
+      return codes.some((code) => keys[code]);
+    }
+
+    // -------------------------------------------------------------------------
+    // World data
+    // -------------------------------------------------------------------------
+    const platforms = [];
+    const tokens = [];
+    const enemies = [];
+    const checkpoints = [];
+    const decorations = [];
+    const particles = [];
+    const bolts = [];
+    const enemyShots = [];
+
+    let player = null;
+    let boss = null;
+
+    function addPlatform(x, y, w, h, type = "server") {
+      platforms.push({ x, y, w, h, type });
+    }
+
+    function addToken(x, y) {
+      tokens.push({ x, y, r: 12, collected: false, bob: Math.random() * Math.PI * 2 });
+    }
+
+    function addCheckpoint(x, y, label) {
+      checkpoints.push({ x, y, label, active: false, pulse: 0 });
+    }
+
+    function addEnemy(type, x, y, options = {}) {
+      enemies.push({
+        type,
+        x,
+        y,
+        w: options.w || 42,
+        h: options.h || 38,
+        vx: options.vx || 0,
+        vy: options.vy || 0,
+        hp: options.hp || 2,
+        maxHp: options.hp || 2,
+        dir: options.dir || 1,
+        patrolMin: options.patrolMin ?? x - 90,
+        patrolMax: options.patrolMax ?? x + 90,
+        baseY: y,
+        floatPhase: Math.random() * Math.PI * 2,
+        shootCooldown: 1.2 + Math.random(),
+        hitFlash: 0,
+        dead: false
+      });
+    }
+
+    function buildWorld() {
+      platforms.length = 0;
+      tokens.length = 0;
+      enemies.length = 0;
+      checkpoints.length = 0;
+      decorations.length = 0;
+      particles.length = 0;
+      bolts.length = 0;
+      enemyShots.length = 0;
+
+      // Main shoreline floor with deliberate gaps that require jumping.
+      addPlatform(0, 470, 760, 70, "beach");
+      addPlatform(820, 470, 520, 70, "beach");
+      addPlatform(1400, 430, 360, 110, "server");
+      addPlatform(1820, 470, 620, 70, "beach");
+      addPlatform(2500, 410, 420, 130, "server");
+      addPlatform(2980, 470, 520, 70, "beach");
+      addPlatform(3560, 430, 420, 110, "server");
+      addPlatform(4040, 470, 620, 70, "beach");
+      addPlatform(4720, 430, 420, 110, "server");
+      addPlatform(5200, 470, 1000, 70, "boss");
+
+      // Floating terminal platforms and weird beach-server hybrids.
+      addPlatform(260, 360, 150, 24, "terminal");
+      addPlatform(520, 300, 130, 24, "terminal");
+      addPlatform(930, 350, 170, 24, "terminal");
+      addPlatform(1180, 285, 150, 24, "terminal");
+      addPlatform(1510, 330, 170, 24, "terminal");
+      addPlatform(1980, 350, 180, 24, "terminal");
+      addPlatform(2260, 285, 150, 24, "terminal");
+      addPlatform(2600, 315, 170, 24, "terminal");
+      addPlatform(3090, 350, 160, 24, "terminal");
+      addPlatform(3340, 285, 150, 24, "terminal");
+      addPlatform(3690, 330, 170, 24, "terminal");
+      addPlatform(4180, 350, 180, 24, "terminal");
+      addPlatform(4460, 285, 150, 24, "terminal");
+      addPlatform(4860, 330, 170, 24, "terminal");
+      addPlatform(5120, 285, 150, 24, "terminal");
+
+      // Collectible prompt tokens placed along the route and above jumps.
+      [
+        180, 230, 280, 330,
+        300, 340, 380,
+        560, 600, 640,
+        880, 930, 980,
+        1140, 1190, 1240,
+        1470, 1520, 1570,
+        1700, 1750, 1800,
+        1940, 1990, 2040,
+        2220, 2270, 2320,
+        2560, 2610, 2660,
+        2820, 2870, 2920,
+        3050, 3100, 3150,
+        3300, 3350, 3400,
+        3650, 3700, 3750,
+        3920, 3970, 4020,
+        4140, 4190, 4240,
+        4420, 4470, 4520,
+        4820, 4870, 4920,
+        5080, 5130, 5180
+      ].forEach((x, index) => {
+        const y = 250 + ((index * 47) % 170);
+        addToken(x, y);
+      });
+
+      // Checkpoints are small modem obelisks that save respawn position.
+      addCheckpoint(120, 470, "BOOT");
+      addCheckpoint(1450, 430, "CACHE");
+      addCheckpoint(2550, 410, "SHELL");
+      addCheckpoint(3620, 430, "PROXY");
+      addCheckpoint(4780, 430, "ARENA");
+
+      // Corrupted shellfish patrol the beach and server shelves.
+      addEnemy("shellfish", 620, 432, { patrolMin: 520, patrolMax: 720, hp: 2 });
+      addEnemy("shellfish", 1010, 432, { patrolMin: 880, patrolMax: 1260, hp: 2 });
+      addEnemy("shellfish", 1900, 432, { patrolMin: 1840, patrolMax: 2360, hp: 2 });
+      addEnemy("shellfish", 3060, 432, { patrolMin: 3000, patrolMax: 3420, hp: 2 });
+      addEnemy("shellfish", 4120, 432, { patrolMin: 4060, patrolMax: 4580, hp: 2 });
+
+      // Rogue terminals hover or stand like broken kiosks and fire error packets.
+      addEnemy("terminal", 1240, 245, { w: 48, h: 54, hp: 3 });
+      addEnemy("terminal", 2280, 245, { w: 48, h: 54, hp: 3 });
+      addEnemy("terminal", 3360, 245, { w: 48, h: 54, hp: 3 });
+      addEnemy("terminal", 4480, 245, { w: 48, h: 54, hp: 3 });
+
+      // Floating error bubbles drift in sine waves.
+      addEnemy("bubble", 760, 250, { w: 34, h: 34, hp: 1 });
+      addEnemy("bubble", 1660, 230, { w: 34, h: 34, hp: 1 });
+      addEnemy("bubble", 2760, 220, { w: 34, h: 34, hp: 1 });
+      addEnemy("bubble", 3860, 230, { w: 34, h: 34, hp: 1 });
+      addEnemy("bubble", 4980, 230, { w: 34, h: 34, hp: 1 });
+
+      // Decorative props: palm routers, cable kelp, server coral, terminal crabs.
+      const random = seededRandom(424242);
+      for (let i = 0; i < 90; i++) {
+        const x = random() * WORLD_WIDTH;
+        const kindRoll = random();
+        const kind = kindRoll < 0.34 ? "palmRouter" : kindRoll < 0.67 ? "cableKelp" : "serverCoral";
+        decorations.push({
+          x,
+          y: 470,
+          kind,
+          scale: 0.7 + random() * 0.8,
+          hue: Math.floor(random() * 360),
+          phase: random() * Math.PI * 2
+        });
+      }
+    }
+
+    function resetPlayer(atCheckpoint = true) {
+      const cp = checkpoints[checkpointIndex];
+      player = {
+        x: atCheckpoint && cp ? cp.x + 40 : 70,
+        y: atCheckpoint && cp ? cp.y - 58 : 390,
+        w: 34,
+        h: 48,
+        vx: 0,
+        vy: 0,
+        facing: 1,
+        grounded: false,
+        coyote: 0,
+        jumpBuffer: 0,
+        health: 5,
+        maxHealth: 5,
+        invulnerable: 0,
+        shootCooldown: 0,
+        walkCycle: 0,
+        capeWave: 0
+      };
+    }
+
+    function spawnBoss() {
+      boss = {
+        x: 5860,
+        y: 250,
+        w: 210,
+        h: 150,
+        vx: 0,
+        vy: 0,
+        hp: 18,
+        maxHp: 18,
+        phase: 1,
+        timer: 0,
+        attackTimer: 1.4,
+        hitFlash: 0,
+        glitch: 0,
+        defeated: false,
+        deathTimer: 0,
+        clawAngle: 0,
+        eyeBlink: 0
+      };
+    }
+
+    function startNewRun() {
+      buildWorld();
+      score = 0;
+      tokensCollected = 0;
+      checkpointIndex = 0;
+      bossDefeated = false;
+      cameraX = 0;
+      shakeTimer = 0;
+      flashTimer = 0;
+      resetPlayer(false);
+      spawnBoss();
+      gameState = STATE.PLAYING;
+    }
+
+    // -------------------------------------------------------------------------
+    // Physics and gameplay updates
+    // -------------------------------------------------------------------------
+    function updatePlayer(dt) {
+      const moveLeft = keyDown("ArrowLeft", "KeyA");
+      const moveRight = keyDown("ArrowRight", "KeyD");
+      const jumpPressed = keyDown("Space", "ArrowUp", "KeyW");
+      const shootPressed = keyDown("KeyJ") || mouse.down;
+
+      let targetVx = 0;
+      if (moveLeft) targetVx -= PLAYER_SPEED;
+      if (moveRight) targetVx += PLAYER_SPEED;
+
+      if (targetVx !== 0) {
+        player.facing = targetVx > 0 ? 1 : -1;
+        player.walkCycle += dt * 12;
+      } else {
+        player.walkCycle += dt * 4;
+      }
+
+      player.vx = lerp(player.vx, targetVx, 1 - Math.pow(0.0008, dt));
+
+      if (jumpPressed) player.jumpBuffer = 0.12;
+      player.jumpBuffer = Math.max(0, player.jumpBuffer - dt);
+      player.coyote = player.grounded ? 0.1 : Math.max(0, player.coyote - dt);
+
+      if (player.jumpBuffer > 0 && player.coyote > 0) {
+        player.vy = JUMP_VELOCITY;
+        player.grounded = false;
+        player.coyote = 0;
+        player.jumpBuffer = 0;
+        burst(player.x + player.w / 2, player.y + player.h, "#4dfcff", 8);
+      }
+
+      player.vy += GRAVITY * dt;
+      player.vy = clamp(player.vy, -900, 980);
+
+      player.x += player.vx * dt;
+      resolveHorizontalCollisions();
+
+      player.y += player.vy * dt;
+      resolveVerticalCollisions();
+
+      player.x = clamp(player.x, 0, WORLD_WIDTH - player.w);
+
+      player.shootCooldown = Math.max(0, player.shootCooldown - dt);
+      if (shootPressed && player.shootCooldown <= 0) {
+        shootPromptBolt();
+        player.shootCooldown = 0.22;
+      }
+
+      player.invulnerable = Math.max(0, player.invulnerable - dt);
+      player.capeWave += dt * (6 + Math.abs(player.vx) * 0.015);
+
+      if (player.y > H + 160) {
+        damagePlayer(2, "void");
+        if (player.health > 0) respawnAtCheckpoint();
+      }
+
+      if (!bossDefeated && player.x > BOSS_TRIGGER_X && !boss.defeated) {
+        // Keep the player inside the boss arena once the fight begins.
+        player.x = clamp(player.x, BOSS_TRIGGER_X - 80, BOSS_ARENA_END - player.w);
+      }
+    }
+
+    function resolveHorizontalCollisions() {
+      for (const p of platforms) {
+        const pr = { x: player.x, y: player.y, w: player.w, h: player.h };
+        if (rectsOverlap(pr, p)) {
+          if (player.vx > 0) player.x = p.x - player.w;
+          else if (player.vx < 0) player.x = p.x + p.w;
+          player.vx = 0;
+        }
+      }
+    }
+
+    function resolveVerticalCollisions() {
+      player.grounded = false;
+
+      for (const p of platforms) {
+        const pr = { x: player.x, y: player.y, w: player.w, h: player.h };
+        if (rectsOverlap(pr, p)) {
+          if (player.vy > 0) {
+            player.y = p.y - player.h;
+            player.vy = 0;
+            player.grounded = true;
+          } else if (player.vy < 0) {
+            player.y = p.y + p.h;
+            player.vy = 0;
+          }
+        }
+      }
+    }
+
+    function shootPromptBolt() {
+      const muzzleX = player.x + (player.facing > 0 ? player.w + 4 : -10);
+      const muzzleY = player.y + 22;
+      bolts.push({
+        x: muzzleX,
+        y: muzzleY,
+        w: 18,
+        h: 8,
+        vx: player.facing * 620,
+        life: 1.25,
+        spin: 0
+      });
+      burst(muzzleX, muzzleY, "#b7ff4d", 5);
+    }
+
+    function updateBolts(dt) {
+      for (let i = bolts.length - 1; i >= 0; i--) {
+        const b = bolts[i];
+        b.x += b.vx * dt;
+        b.life -= dt;
+        b.spin += dt * 18;
+
+        let remove = b.life <= 0 || b.x < cameraX - 80 || b.x > cameraX + W + 80;
+
+        for (const p of platforms) {
+          if (rectsOverlap(b, p)) {
+            remove = true;
+            burst(b.x + b.w / 2, b.y + b.h / 2, "#4dfcff", 6);
+            break;
+          }
+        }
+
+        if (!remove) {
+          for (const enemy of enemies) {
+            if (!enemy.dead && rectsOverlap(b, enemy)) {
+              enemy.hp -= 1;
+              enemy.hitFlash = 0.12;
+              remove = true;
+              burst(b.x + b.w / 2, b.y + b.h / 2, "#ff4fd8", 10);
+              if (enemy.hp <= 0) {
+                enemy.dead = true;
+                score += enemy.type === "terminal" ? 250 : enemy.type === "bubble" ? 120 : 180;
+                burst(enemy.x + enemy.w / 2, enemy.y + enemy.h / 2, "#ffd166", 18);
+              }
+              break;
+            }
+          }
+        }
+
+        if (!remove && boss && !boss.defeated && rectsOverlap(b, boss)) {
+          boss.hp -= 1;
+          boss.hitFlash = 0.16;
+          boss.glitch = 0.35;
+          score += 80;
+          remove = true;
+          shakeTimer = Math.max(shakeTimer, 0.08);
+          burst(b.x + b.w / 2, b.y + b.h / 2, "#ff4fd8", 16);
+          if (boss.hp <= 0) defeatBoss();
+        }
+
+        if (remove) bolts.splice(i, 1);
+      }
+    }
+
+    function updateEnemies(dt) {
+      for (const enemy of enemies) {
+        if (enemy.dead) continue;
+
+        enemy.hitFlash = Math.max(0, enemy.hitFlash - dt);
+        enemy.floatPhase += dt * 2.4;
+
+        if (enemy.type === "shellfish") {
+          enemy.x += enemy.dir * 82 * dt;
+          if (enemy.x < enemy.patrolMin) {
+            enemy.x = enemy.patrolMin;
+            enemy.dir = 1;
+          }
+          if (enemy.x > enemy.patrolMax) {
+            enemy.x = enemy.patrolMax;
+            enemy.dir = -1;
+          }
+          enemy.y = enemy.baseY + Math.sin(enemy.floatPhase * 2) * 3;
+        }
+
+        if (enemy.type === "bubble") {
+          enemy.x += Math.sin(enemy.floatPhase * 0.8) * 34 * dt;
+          enemy.y = enemy.baseY + Math.sin(enemy.floatPhase) * 34;
+        }
+
+        if (enemy.type === "terminal") {
+          enemy.y = enemy.baseY + Math.sin(enemy.floatPhase * 1.3) * 8;
+          enemy.shootCooldown -= dt;
+          const nearPlayer = Math.abs(enemy.x - player.x) < 520 && Math.abs(enemy.y - player.y) < 220;
+          if (nearPlayer && enemy.shootCooldown <= 0) {
+            enemy.shootCooldown = 1.55 + Math.random() * 0.8;
+            const dx = player.x - enemy.x;
+            const dy = player.y - enemy.y;
+            const len = Math.hypot(dx, dy) || 1;
+            enemyShots.push({
+              x: enemy.x + enemy.w / 2,
+              y: enemy.y + enemy.h / 2,
+              vx: (dx / len) * 260,
+              vy: (dy / len) * 260,
+              r: 8,
+              life: 3,
+              text: Math.random() < 0.5 ? "404" : "ERR"
+            });
+          }
+        }
+
+        if (rectsOverlap(player, enemy) && player.invulnerable <= 0) {
+          damagePlayer(1, enemy.type);
+        }
+      }
+
+      enemies.splice(0, enemies.length, ...enemies.filter((e) => !e.dead || e.hitFlash > 0));
+    }
+
+    function updateEnemyShots(dt) {
+      for (let i = enemyShots.length - 1; i >= 0; i--) {
+        const shot = enemyShots[i];
+        shot.x += shot.vx * dt;
+        shot.y += shot.vy * dt;
+        shot.life -= dt;
+
+        let remove = shot.life <= 0;
+        for (const p of platforms) {
+          if (pointInRect(shot.x, shot.y, p)) {
+            remove = true;
+            burst(shot.x, shot.y, "#ff4f6d", 8);
+            break;
+          }
+        }
+
+        if (!remove && Math.hypot(shot.x - (player.x + player.w / 2), shot.y - (player.y + player.h / 2)) < 24) {
+          damagePlayer(1, "error");
+          remove = true;
+        }
+
+        if (remove) enemyShots.splice(i, 1);
+      }
+    }
+
+    function updateTokens(dt) {
+      for (const token of tokens) {
+        if (token.collected) continue;
+        token.bob += dt * 4;
+        const ty = token.y + Math.sin(token.bob) * 6;
+        const tr = { x: token.x - token.r, y: ty - token.r, w: token.r * 2, h: token.r * 2 };
+        if (rectsOverlap(player, tr)) {
+          token.collected = true;
+          tokensCollected += 1;
+          score += 50;
+          burst(token.x, ty, "#ffd166", 14);
+        }
+      }
+    }
+
+    function updateCheckpoints() {
+      for (let i = 0; i < checkpoints.length; i++) {
+        const cp = checkpoints[i];
+        cp.pulse += 0.05;
+        if (!cp.active && Math.abs(player.x - cp.x) < 42 && Math.abs(player.y + player.h - cp.y) < 80) {
+          cp.active = true;
+          checkpointIndex = i;
+          score += 100;
+          burst(cp.x, cp.y - 40, "#4dfcff", 22);
+          flashTimer = 0.18;
+        }
+      }
+    }
+
+    function updateBoss(dt) {
+      if (!boss || boss.defeated) {
+        if (boss && boss.defeated) {
+          boss.deathTimer += dt;
+          boss.glitch = 1;
+        }
+        return;
+      }
+
+      boss.timer += dt;
+      boss.attackTimer -= dt;
+      boss.hitFlash = Math.max(0, boss.hitFlash - dt);
+      boss.glitch = Math.max(0, boss.glitch - dt);
+      boss.clawAngle = Math.sin(boss.timer * 3.2) * 0.22;
+      boss.eyeBlink = Math.sin(boss.timer * 1.7) > 0.96 ? 1 : 0;
+
+      const arenaCenter = (BOSS_TRIGGER_X + BOSS_ARENA_END) / 2;
+      const desiredX = arenaCenter + Math.sin(boss.timer * 0.75) * 190;
+      boss.x = lerp(boss.x, desiredX, 1 - Math.pow(0.02, dt));
+      boss.y = 230 + Math.sin(boss.timer * 1.25) * 34;
+
+      if (boss.hp < boss.maxHp * 0.55) boss.phase = 2;
+
+      if (boss.attackTimer <= 0) {
+        const count = boss.phase === 1 ? 3 : 5;
+        for (let i = 0; i < count; i++) {
+          const spread = (i - (count - 1) / 2) * 54;
+          enemyShots.push({
+            x: boss.x + boss.w / 2 + spread,
+            y: boss.y + 34,
+            vx: spread * 0.35,
+            vy: 120 + Math.random() * 120,
+            r: 13,
+            life: 4.2,
+            text: ["SEGFAULT", "NULL", "CLAW", "GLITCH", "0xLOB"][Math.floor(Math.random() * 5)],
+            bossBubble: true
+          });
+        }
+        boss.attackTimer = boss.phase === 1 ? 1.35 : 0.82;
+        boss.glitch = 0.45;
+        shakeTimer = Math.max(shakeTimer, 0.12);
+      }
+
+      if (rectsOverlap(player, boss) && player.invulnerable <= 0) {
+        damagePlayer(1, "boss");
+      }
+    }
+
+    function defeatBoss() {
+      boss.hp = 0;
+      boss.defeated = true;
+      bossDefeated = true;
+      score += 2000;
+      shakeTimer = 0.7;
+      flashTimer = 0.35;
+      burst(boss.x + boss.w / 2, boss.y + boss.h / 2, "#ffd166", 80);
+      burst(boss.x + boss.w / 2, boss.y + boss.h / 2, "#ff4fd8", 80);
+      setTimeout(() => {
+        if (gameState === STATE.PLAYING) gameState = STATE.WIN;
+      }, 900);
+    }
+
+    function damagePlayer(amount, source) {
+      if (player.invulnerable > 0) return;
+      player.health -= amount;
+      player.invulnerable = 1.15;
+      shakeTimer = Math.max(shakeTimer, 0.22);
+      flashTimer = Math.max(flashTimer, 0.12);
+      burst(player.x + player.w / 2, player.y + player.h / 2, source === "boss" ? "#ff4fd8" : "#ff4f6d", 22);
+
+      if (player.health <= 0) {
+        player.health = 0;
+        gameState = STATE.GAME_OVER;
+      }
+    }
+
+    function respawnAtCheckpoint() {
+      const cp = checkpoints[checkpointIndex];
+      player.x = cp.x + 40;
+      player.y = cp.y - player.h - 4;
+      player.vx = 0;
+      player.vy = 0;
+      player.invulnerable = 1.4;
+    }
+
+    function burst(x, y, color, count) {
+      for (let i = 0; i < count; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 60 + Math.random() * 240;
+        particles.push({
+          x,
+          y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          life: 0.35 + Math.random() * 0.55,
+          maxLife: 0.9,
+          color,
+          size: 2 + Math.random() * 4
+        });
+      }
+    }
+
+    function updateParticles(dt) {
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy += 420 * dt;
+        p.life -= dt;
+        if (p.life <= 0) particles.splice(i, 1);
+      }
+    }
+
+    function updateCamera(dt) {
+      const target = clamp(player.x - W * 0.38, 0, WORLD_WIDTH - W);
+      cameraX = lerp(cameraX, target, 1 - Math.pow(0.0005, dt));
+      shakeTimer = Math.max(0, shakeTimer - dt);
+      flashTimer = Math.max(0, flashTimer - dt);
+    }
+
+    function update(dt) {
+      if (gameState !== STATE.PLAYING) return;
+
+      updatePlayer(dt);
+      updateBolts(dt);
+      updateEnemies(dt);
+      updateEnemyShots(dt);
+      updateTokens(dt);
+      updateCheckpoints();
+      updateBoss(dt);
+      updateParticles(dt);
+      updateCamera(dt);
+    }
+
+    // -------------------------------------------------------------------------
+    // Drawing helpers
+    // -------------------------------------------------------------------------
+    function worldToScreenX(x) {
+      return x - cameraX;
+    }
+
+    function drawText(text, x, y, size, color, align = "left", glow = 0) {
+      ctx.save();
+      ctx.font = `bold ${size}px "Courier New", monospace`;
+      ctx.textAlign = align;
+      ctx.textBaseline = "middle";
+      if (glow > 0) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = glow;
+      }
+      ctx.fillStyle = color;
+      ctx.fillText(text, x, y);
+      ctx.restore();
+    }
+
+    function drawPanel(x, y, w, h, alpha = 0.72) {
+      ctx.save();
+      ctx.fillStyle = `rgba(5, 8, 22, ${alpha})`;
+      ctx.strokeStyle = "rgba(77, 252, 255, 0.55)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawBackground() {
+      const sky = ctx.createLinearGradient(0, 0, 0, H);
+      sky.addColorStop(0, "#171043");
+      sky.addColorStop(0.45, "#0d2450");
+      sky.addColorStop(1, "#07101f");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, W, H);
+
+      // Distant moon/modem sun.
+      ctx.save();
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = "#ffd166";
+      ctx.shadowColor = "#ffd166";
+      ctx.shadowBlur = 28;
+      ctx.beginPath();
+      ctx.arc(W - 130, 92, 42, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#101333";
+      ctx.fillRect(W - 168, 86, 76, 8);
+      ctx.fillRect(W - 150, 104, 58, 6);
+      ctx.restore();
+
+      // Parallax layer 1: far server skyline.
+      drawSkyline(0.18, "#111a3d", 360, 70);
+      // Parallax layer 2: closer terminal towers.
+      drawSkyline(0.36, "#17285a", 410, 95);
+
+      // Parallax ocean/data stream.
+      ctx.save();
+      ctx.globalAlpha = 0.75;
+      for (let i = 0; i < 18; i++) {
+        const x = ((i * 90 - cameraX * 0.25) % (W + 180)) - 90;
+        const y = 390 + Math.sin(elapsed * 1.5 + i) * 8;
+        ctx.fillStyle = i % 2 ? "rgba(77,252,255,0.22)" : "rgba(255,79,216,0.18)";
+        ctx.fillRect(x, y, 70, 4);
+      }
+      ctx.restore();
+    }
+
+    function drawSkyline(parallax, color, baseY, maxH) {
+      ctx.save();
+      ctx.fillStyle = color;
+      const offset = -(cameraX * parallax) % 160;
+      for (let x = offset - 160; x < W + 160; x += 160) {
+        const h = 40 + ((Math.sin(x * 0.013) + 1) / 2) * maxH;
+        ctx.fillRect(x, baseY - h, 92, h + 120);
+        ctx.fillStyle = "rgba(77,252,255,0.18)";
+        for (let wy = baseY - h + 14; wy < baseY; wy += 22) {
+          ctx.fillRect(x + 14, wy, 10, 6);
+          ctx.fillRect(x + 42, wy + 4, 12, 6);
+          ctx.fillRect(x + 68, wy, 8, 6);
+        }
+        ctx.fillStyle = color;
+      }
+      ctx.restore();
+    }
+
+    function drawDecorations() {
+      for (const d of decorations) {
+        const x = worldToScreenX(d.x);
+        if (x < -120 || x > W + 120) continue;
+        ctx.save();
+        ctx.translate(x, d.y);
+        ctx.scale(d.scale, d.scale);
+
+        if (d.kind === "palmRouter") {
+          ctx.strokeStyle = "#2bd9a3";
+          ctx.lineWidth = 7;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.quadraticCurveTo(10, -58, -4, -105);
+          ctx.stroke();
+          ctx.fillStyle = "#4dfcff";
+          for (let i = 0; i < 5; i++) {
+            ctx.beginPath();
+            ctx.ellipse(-4 + Math.cos(i * 1.25) * 26, -108 + Math.sin(i * 1.25) * 16, 24, 8, i * 0.6, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = "#ff4fd8";
+          ctx.fillRect(-18, -118, 28, 10);
+        }
+
+        if (d.kind === "cableKelp") {
+          ctx.strokeStyle = `hsl(${d.hue}, 90%, 62%)`;
+          ctx.lineWidth = 4;
+          for (let i = 0; i < 4; i++) {
+            ctx.beginPath();
+            ctx.moveTo(i * 8 - 12, 0);
+            ctx.quadraticCurveTo(
+              i * 10 - 20 + Math.sin(elapsed * 2 + d.phase + i) * 12,
+              -35,
+              i * 8 - 8,
+              -72 - i * 8
+            );
+            ctx.stroke();
+          }
+        }
+
+        if (d.kind === "serverCoral") {
+          ctx.fillStyle = "#263b78";
+          ctx.fillRect(-18, -42, 36, 42);
+          ctx.fillStyle = "#4dfcff";
+          ctx.fillRect(-12, -34, 24, 5);
+          ctx.fillRect(-12, -22, 18, 5);
+          ctx.fillStyle = "#b7ff4d";
+          ctx.beginPath();
+          ctx.arc(10, -12, 4 + Math.sin(elapsed * 4 + d.phase) * 1.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.restore();
+      }
+    }
+
+    function drawPlatforms() {
+      for (const p of platforms) {
+        const x = worldToScreenX(p.x);
+        if (x + p.w < -40 || x > W + 40) continue;
+
+        ctx.save();
+        if (p.type === "beach") {
+          ctx.fillStyle = "#d7a85d";
+          ctx.fillRect(x, p.y, p.w, p.h);
+          ctx.fillStyle = "#ffd166";
+          for (let i = 0; i < p.w; i += 28) {
+            ctx.fillRect(x + i, p.y, 14, 5);
+          }
+          ctx.fillStyle = "rgba(77,252,255,0.25)";
+          ctx.fillRect(x, p.y + 12, p.w, 3);
+        } else if (p.type === "boss") {
+          ctx.fillStyle = "#2a1747";
+          ctx.fillRect(x, p.y, p.w, p.h);
+          ctx.fillStyle = "#ff4fd8";
+          ctx.fillRect(x, p.y, p.w, 6);
+          ctx.fillStyle = "rgba(77,252,255,0.22)";
+          for (let i = 0; i < p.w; i += 42) {
+            ctx.fillRect(x + i, p.y + 18, 24, 4);
+          }
+        } else if (p.type === "terminal") {
+          ctx.fillStyle = "#101a38";
+          ctx.fillRect(x, p.y, p.w, p.h);
+          ctx.strokeStyle = "#4dfcff";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(x + 1, p.y + 1, p.w - 2, p.h - 2);
+          ctx.fillStyle = "#b7ff4d";
+          ctx.fillRect(x + 8, p.y + 8, p.w - 16, 4);
+        } else {
+          ctx.fillStyle = "#17224d";
+          ctx.fillRect(x, p.y, p.w, p.h);
+          ctx.fillStyle = "#0d1330";
+          for (let i = 0; i < p.w; i += 34) {
+            ctx.fillRect(x + i + 6, p.y + 12, 20, 8);
+            ctx.fillRect(x + i + 6, p.y + 30, 20, 8);
+          }
+          ctx.strokeStyle = "rgba(77,252,255,0.55)";
+          ctx.strokeRect(x + 0.5, p.y + 0.5, p.w - 1, p.h - 1);
+        }
+        ctx.restore();
+      }
+    }
+
+    function drawCheckpoints() {
+      for (const cp of checkpoints) {
+        const x = worldToScreenX(cp.x);
+        if (x < -80 || x > W + 80) continue;
+
+        ctx.save();
+        ctx.translate(x, cp.y);
+        const glow = cp.active ? 18 : 6;
+        ctx.shadowColor = cp.active ? "#4dfcff" : "#ff4fd8";
+        ctx.shadowBlur = glow + Math.sin(cp.pulse) * 4;
+        ctx.fillStyle = cp.active ? "#4dfcff" : "#ff4fd8";
+        ctx.fillRect(-8, -72, 16, 72);
+        ctx.fillStyle = "#07101f";
+        ctx.fillRect(-18, -88, 36, 22);
+        ctx.fillStyle = cp.active ? "#b7ff4d" : "#ffd166";
+        ctx.font = "bold 10px Courier New";
+        ctx.textAlign = "center";
+        ctx.fillText(cp.label, 0, -73);
+        ctx.restore();
+      }
+    }
+
+    function drawTokens() {
+      for (const token of tokens) {
+        if (token.collected) continue;
+        const x = worldToScreenX(token.x);
+        const y = token.y + Math.sin(token.bob) * 6;
+        if (x < -40 || x > W + 40) continue;
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(Math.sin(token.bob * 0.7) * 0.2);
+        ctx.shadowColor = "#ffd166";
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = "#ffd166";
+        ctx.beginPath();
+        ctx.moveTo(0, -14);
+        ctx.lineTo(12, 0);
+        ctx.lineTo(0, 14);
+        ctx.lineTo(-12, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#101333";
+        ctx.font = "bold 12px Courier New";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("T", 0, 1);
+        ctx.restore();
+      }
+    }
+
+    function drawPlayer() {
+      const x = worldToScreenX(player.x);
+      const y = player.y;
+      const flicker = player.invulnerable > 0 && Math.floor(elapsed * 18) % 2 === 0;
+      if (flicker) return;
+
+      ctx.save();
+      ctx.translate(x + player.w / 2, y + player.h / 2);
+      ctx.scale(player.facing, 1);
+
+      // Cape behind the tiny hooded explorer.
+      ctx.fillStyle = "#7c3cff";
+      ctx.beginPath();
+      ctx.moveTo(-8, -8);
+      ctx.quadraticCurveTo(-34 - Math.sin(player.capeWave) * 8, 4, -24, 28);
+      ctx.quadraticCurveTo(-8, 20, 2, 12);
+      ctx.closePath();
+      ctx.fill();
+
+      // Hooded body.
+      ctx.fillStyle = "#111827";
+      ctx.beginPath();
+      ctx.roundRect(-15, -18, 30, 38, 10);
+      ctx.fill();
+
+      // Hood peak.
+      ctx.fillStyle = "#1f2937";
+      ctx.beginPath();
+      ctx.moveTo(-16, -10);
+      ctx.quadraticCurveTo(0, -34, 16, -10);
+      ctx.quadraticCurveTo(4, -18, -16, -10);
+      ctx.fill();
+
+      // Glowing terminal eyes.
+      ctx.shadowColor = "#4dfcff";
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = "#4dfcff";
+      ctx.fillRect(-8, -8, 6, 4);
+      ctx.fillRect(3, -8, 6, 4);
+
+      // Tiny legs and boots.
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#0f172a";
+      const legOffset = Math.sin(player.walkCycle) * 4;
+      ctx.fillRect(-10, 18, 7, 12 + legOffset);
+      ctx.fillRect(4, 18, 7, 12 - legOffset);
+      ctx.fillStyle = "#b7ff4d";
+      ctx.fillRect(-12, 28 + legOffset, 10, 4);
+      ctx.fillRect(2, 28 - legOffset, 10, 4);
+
+      // Small antenna/terminal wand.
+      ctx.strokeStyle = "#ff4fd8";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(12, 2);
+      ctx.lineTo(22, -4);
+      ctx.stroke();
+      ctx.fillStyle = "#ff4fd8";
+      ctx.beginPath();
+      ctx.arc(24, -5, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    function drawEnemies() {
+      for (const enemy of enemies) {
+        if (enemy.dead) continue;
+        const x = worldToScreenX(enemy.x);
+        const y = enemy.y;
+        if (x + enemy.w < -60 || x > W + 60) continue;
+
+        ctx.save();
+        if (enemy.hitFlash > 0) {
+          ctx.globalAlpha = 0.65 + Math.sin(elapsed * 60) * 0.25;
+        }
+
+        if (enemy.type === "shellfish") {
+          ctx.translate(x + enemy.w / 2, y + enemy.h / 2);
+          ctx.scale(enemy.dir, 1);
+          ctx.fillStyle = "#ff7a59";
+          ctx.beginPath();
+          ctx.ellipse(0, 4, 22, 15, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#ffd166";
+          ctx.beginPath();
+          ctx.arc(-8, -4, 5, 0, Math.PI * 2);
+          ctx.arc(8, -4, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#101333";
+          ctx.fillRect(-9, -5, 3, 3);
+          ctx.fillRect(7, -5, 3, 3);
+          ctx.strokeStyle = "#4dfcff";
+          ctx.lineWidth = 2;
+          for (let i = -2; i <= 2; i++) {
+            ctx.beginPath();
+            ctx.moveTo(i * 7, 14);
+            ctx.lineTo(i * 9, 22 + Math.sin(elapsed * 8 + i) * 3);
+            ctx.stroke();
+          }
+        }
+
+        if (enemy.type === "terminal") {
+          ctx.translate(x, y);
+          ctx.fillStyle = "#111827";
+          ctx.fillRect(0, 0, enemy.w, enemy.h);
+          ctx.strokeStyle = "#4dfcff";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(1, 1, enemy.w - 2, enemy.h - 2);
+          ctx.fillStyle = "#050713";
+          ctx.fillRect(6, 8, enemy.w - 12, 22);
+          ctx.fillStyle = "#b7ff4d";
+          ctx.font = "bold 9px Courier New";
+          ctx.fillText(">_", 10, 23);
+          ctx.fillStyle = "#ff4fd8";
+          ctx.fillRect(8, 38, enemy.w - 16, 5);
+          ctx.fillStyle = "#4dfcff";
+          ctx.fillRect(12, 48, 8, 8);
+          ctx.fillRect(28, 48, 8, 8);
+        }
+
+        if (enemy.type === "bubble") {
+          ctx.translate(x + enemy.w / 2, y + enemy.h / 2);
+          ctx.rotate(Math.sin(enemy.floatPhase) * 0.2);
+          ctx.shadowColor = "#ff4fd8";
+          ctx.shadowBlur = 14;
+          ctx.fillStyle = "rgba(255,79,216,0.35)";
+          ctx.beginPath();
+          ctx.arc(0, 0, 18, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#4dfcff";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = "#ffd166";
+          ctx.font = "bold 12px Courier New";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("!", 0, 1);
+        }
+
+        ctx.restore();
+      }
+    }
+
+    function drawBoss() {
+      if (!boss) return;
+      const x = worldToScreenX(boss.x);
+      const y = boss.y;
+      if (x + boss.w < -120 || x > W + 120) return;
+
+      ctx.save();
+      ctx.translate(x + boss.w / 2, y + boss.h / 2);
+
+      if (boss.defeated) {
+        ctx.rotate(Math.sin(boss.deathTimer * 8) * 0.08);
+        ctx.globalAlpha = clamp(1.2 - boss.deathTimer * 0.45, 0.25, 1);
+      }
+
+      // Glitch slices behind the lobster.
+      if (boss.glitch > 0 || boss.defeated) {
+        ctx.save();
+        ctx.globalAlpha = 0.45;
+        ctx.fillStyle = "#4dfcff";
+        for (let i = 0; i < 7; i++) {
+          const gy = -70 + i * 22 + Math.sin(elapsed * 30 + i) * 8;
+          ctx.fillRect(-120 + Math.random() * 20, gy, 240, 4);
+        }
+        ctx.fillStyle = "#ff4fd8";
+        for (let i = 0; i < 5; i++) {
+          ctx.fillRect(-110 + Math.random() * 30, -55 + i * 28, 220, 3);
+        }
+        ctx.restore();
+      }
+
+      // Tail segments.
+      ctx.fillStyle = "#8b1e3f";
+      for (let i = 0; i < 4; i++) {
+        ctx.beginPath();
+        ctx.ellipse(-70 + i * 18, 42 + i * 8, 34 - i * 4, 20 - i * 2, -0.25, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Armoured body.
+      ctx.shadowColor = boss.hitFlash > 0 ? "#ffffff" : "#ff4fd8";
+      ctx.shadowBlur = boss.hitFlash > 0 ? 28 : 16;
+      ctx.fillStyle = boss.hitFlash > 0 ? "#ffe8f8" : "#c2255c";
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 86, 58, 0.05, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Shell armour plates.
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#6d1638";
+      ctx.beginPath();
+      ctx.ellipse(-18, -8, 48, 34, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#ff9f1c";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(-58, -10);
+      ctx.quadraticCurveTo(-10, -48, 42, -18);
+      ctx.stroke();
+
+      // Mismatched claws: one huge cyan claw, one smaller amber claw.
+      ctx.save();
+      ctx.translate(-82, -18);
+      ctx.rotate(-0.45 + boss.clawAngle);
+      ctx.fillStyle = "#4dfcff";
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(-58, -28);
+      ctx.lineTo(-42, 8);
+      ctx.lineTo(-72, 28);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#07101f";
+      ctx.fillRect(-52, -8, 34, 7);
+      ctx.restore();
+
+      ctx.save();
+      ctx.translate(78, -8);
+      ctx.rotate(0.55 - boss.clawAngle);
+      ctx.fillStyle = "#ffd166";
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(44, -20);
+      ctx.lineTo(34, 6);
+      ctx.lineTo(56, 22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#07101f";
+      ctx.fillRect(34, -4, 24, 6);
+      ctx.restore();
+
+      // Legs.
+      ctx.strokeStyle = "#ff4fd8";
+      ctx.lineWidth = 5;
+      for (let i = 0; i < 6; i++) {
+        const side = i < 3 ? -1 : 1;
+        const lx = side * (34 + (i % 3) * 18);
+        ctx.beginPath();
+        ctx.moveTo(lx, 28);
+        ctx.lineTo(lx + side * 34, 58 + Math.sin(elapsed * 5 + i) * 8);
+        ctx.stroke();
+      }
+
+      // Glowing mismatched eyes.
+      ctx.shadowColor = "#b7ff4d";
+      ctx.shadowBlur = 18;
+      ctx.fillStyle = boss.eyeBlink ? "#07101f" : "#b7ff4d";
+      ctx.beginPath();
+      ctx.arc(-28, -34, 10, 0, Math.PI * 2);
+      ctx.arc(22, -38, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#07101f";
+      ctx.fillRect(-32, -37, 5, 6);
+      ctx.fillRect(18, -43, 6, 7);
+
+      // Weird antenna cables.
+      ctx.strokeStyle = "#4dfcff";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-18, -54);
+      ctx.quadraticCurveTo(-42, -92, -68, -78);
+      ctx.moveTo(18, -56);
+      ctx.quadraticCurveTo(48, -96, 76, -72);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawBolts() {
+      for (const b of bolts) {
+        const x = worldToScreenX(b.x);
+        ctx.save();
+        ctx.translate(x + b.w / 2, b.y + b.h / 2);
+        ctx.rotate(Math.sin(b.spin) * 0.2);
+        ctx.shadowColor = "#b7ff4d";
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = "#b7ff4d";
+        ctx.fillRect(-b.w / 2, -b.h / 2, b.w, b.h);
+        ctx.fillStyle = "#07101f";
+        ctx.font = "bold 8px Courier New";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(">", 0, 0);
+        ctx.restore();
+      }
+    }
+
+    function drawEnemyShots() {
+      for (const shot of enemyShots) {
+        const x = worldToScreenX(shot.x);
+        ctx.save();
+        ctx.shadowColor = shot.bossBubble ? "#ff4fd8" : "#ff4f6d";
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = shot.bossBubble ? "rgba(255,79,216,0.45)" : "rgba(255,79,109,0.45)";
+        ctx.beginPath();
+        ctx.arc(x, shot.y, shot.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#4dfcff";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = "#ecffff";
+        ctx.font = `bold ${shot.bossBubble ? 9 : 8}px Courier New`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(shot.text, x, shot.y);
+        ctx.restore();
+      }
+    }
+
+    function drawParticles() {
+      for (const p of particles) {
+        const x = worldToScreenX(p.x);
+        ctx.save();
+        ctx.globalAlpha = clamp(p.life / p.maxLife, 0, 1);
+        ctx.fillStyle = p.color;
+        ctx.shadowColor = p.color;
+        ctx.shadowBlur = 8;
+        ctx.fillRect(x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+        ctx.restore();
+      }
+    }
+
+    function drawWorld() {
+      drawBackground();
+      drawDecorations();
+      drawPlatforms();
+      drawCheckpoints();
+      drawTokens();
+      drawEnemies();
+      drawBoss();
+      drawPlayer();
+      drawBolts();
+      drawEnemyShots();
+      drawParticles();
+    }
+
+    function drawBar(x, y, w, h, value, maxValue, color, label) {
+      drawPanel(x - 8, y - 22, w + 16, h + 34, 0.62);
+      drawText(label, x, y - 10, 13, "#ecffff");
+      ctx.save();
+      ctx.fillStyle = "rgba(255,255,255,0.12)";
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 10;
+      ctx.fillRect(x, y, w * clamp(value / maxValue, 0, 1), h);
+      ctx.restore();
+    }
+
+    function drawHUD() {
+      drawBar(24, 34, 170, 16, player.health, player.maxHealth, "#ff4f6d", "HEALTH");
+      drawText(`SCORE ${score.toString().padStart(6, "0")}`, 24, 78, 18, "#ffd166", "left", 8);
+      drawText(`TOKENS ${tokensCollected.toString().padStart(2, "0")}`, 24, 104, 16, "#b7ff4d", "left", 6);
+
+      const progress = clamp(player.x / WORLD_WIDTH, 0, 1);
+      drawBar(W - 284, 34, 260, 14, progress, 1, "#4dfcff", "SHORELINE PROGRESS");
+
+      if (boss && !boss.defeated && player.x > BOSS_TRIGGER_X - 260) {
+        drawBar(W / 2 - 190, 34, 380, 18, boss.hp, boss.maxHp, "#ff4fd8", "CYBER-LOBSTER INTEGRITY");
+      }
+
+      if (flashTimer > 0) {
+        ctx.save();
+        ctx.globalAlpha = flashTimer * 1.8;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, W, H);
+        ctx.restore();
+      }
+    }
+
+    function drawStartScreen() {
+      drawBackground();
+      ctx.save();
+      ctx.globalAlpha = 0.75;
+      ctx.fillStyle = "#050713";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+
+      drawText("QWEN4-35B-A3B-NVFP4", W / 2, 118, 42, "#4dfcff", "center", 18);
+      drawText("DIGITAL SHORELINE", W / 2, 166, 28, "#ff4fd8", "center", 14);
+      drawText("A tiny Hermes Agent vs. the Cyber-Lobster", W / 2, 210, 18, "#b7ff4d", "center", 8);
+
+      drawPanel(W / 2 - 260, 250, 520, 170, 0.78);
+      drawText("CONTROLS", W / 2, 282, 22, "#ffd166", "center", 10);
+      drawText("Move: Arrow Keys / WASD", W / 2, 318, 17, "#ecffff", "center");
+      drawText("Jump: Space / W / Up", W / 2, 346, 17, "#ecffff", "center");
+      drawText("Shoot prompt bolts: J or Left Click", W / 2, 374, 17, "#ecffff", "center");
+      drawText("Restart after win/game over: R", W / 2, 402, 17, "#ecffff", "center");
+
+      const blink = Math.sin(elapsed * 5) > -0.2;
+      if (blink) drawText("PRESS ENTER OR CLICK TO BOOT", W / 2, 468, 22, "#4dfcff", "center", 16);
+    }
+
+    function drawGameOverScreen() {
+      drawWorld();
+      ctx.save();
+      ctx.fillStyle = "rgba(5, 7, 19, 0.78)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+
+      drawText("SESSION TERMINATED", W / 2, 170, 42, "#ff4f6d", "center", 18);
+      drawText("The shoreline corrupted your prompt cache.", W / 2, 222, 18, "#ecffff", "center");
+      drawText(`Final score: ${score}`, W / 2, 270, 22, "#ffd166", "center", 8);
+      drawText(`Tokens recovered: ${tokensCollected}`, W / 2, 302, 18, "#b7ff4d", "center");
+      drawText("Press R to reboot the run", W / 2, 370, 24, "#4dfcff", "center", 14);
+    }
+
+    function drawWinScreen() {
+      drawWorld();
+      ctx.save();
+      ctx.fillStyle = "rgba(5, 7, 19, 0.72)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+
+      drawText("CYBER-LOBSTER DEBUGGED", W / 2, 150, 38, "#b7ff4d", "center", 18);
+      drawText("The digital shoreline is stable again.", W / 2, 202, 18, "#ecffff", "center");
+      drawText(`Score: ${score}`, W / 2, 252, 24, "#ffd166", "center", 10);
+      drawText(`Tokens: ${tokensCollected}`, W / 2, 286, 20, "#4dfcff", "center", 8);
+      drawText("Press R to run the shoreline again", W / 2, 360, 24, "#ff4fd8", "center", 14);
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, W, H);
+
+      if (gameState === STATE.START) {
+        drawStartScreen();
+        return;
+      }
+
+      if (gameState === STATE.GAME_OVER) {
+        drawGameOverScreen();
+        return;
+      }
+
+      if (gameState === STATE.WIN) {
+        drawWinScreen();
+        return;
+      }
+
+      ctx.save();
+      if (shakeTimer > 0) {
+        const intensity = shakeTimer * 18;
+        ctx.translate((Math.random() - 0.5) * intensity, (Math.random() - 0.5) * intensity);
+      }
+      drawWorld();
+      ctx.restore();
+
+      drawHUD();
+    }
+
+    // -------------------------------------------------------------------------
+    // Main loop
+    // -------------------------------------------------------------------------
+    function frame(time) {
+      const dt = Math.min(0.033, (time - lastTime) / 1000 || 0);
+      lastTime = time;
+      elapsed += dt;
+
+      update(dt);
+      draw();
+
+      requestAnimationFrame(frame);
+    }
+
+    buildWorld();
+    resetPlayer(false);
+    spawnBoss();
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>

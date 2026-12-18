@@ -1,0 +1,1224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hermes Agent: Digital Shoreline</title>
+<style>
+  /* Retro-tech arcade styling */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(circle at 50% 20%, #12243f 0%, #060a18 70%);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-family: "Courier New", ui-monospace, monospace;
+    color: #d9f4ff;
+    padding: 16px;
+    user-select: none;
+  }
+  h1 {
+    font-size: clamp(18px, 3vw, 30px);
+    letter-spacing: 3px;
+    color: #7dfcff;
+    text-shadow: 0 0 8px #00d0ff, 2px 2px 0 #ff47c8;
+    margin-bottom: 10px;
+    text-align: center;
+  }
+  #wrap {
+    width: min(1020px, 98vw);
+    border: 3px solid #00c8ff;
+    border-radius: 10px;
+    box-shadow: 0 0 24px #00c8ff88, 0 0 60px #ff47c833, inset 0 0 24px #00c8ff22;
+    background: #06121f;
+    overflow: hidden;
+  }
+  canvas { display: block; width: 100%; height: auto; background: #0a1a2e; }
+  #hud {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    align-items: center;
+    padding: 8px 14px;
+    background: #0a1526;
+    border-bottom: 2px solid #00c8ff;
+    font-size: 13px;
+  }
+  #hud .lbl { color: #ff8ce8; letter-spacing: 1px; }
+  .bar {
+    width: 180px; max-width: 35vw; height: 16px;
+    border: 2px solid #7dfcff; border-radius: 8px;
+    overflow: hidden; display: inline-block; vertical-align: middle;
+    background: #122;
+  }
+  .bar > div { height: 100%; width: 100%; transition: width .2s; }
+  #hpFill { background: linear-gradient(90deg, #ff3b6b, #ff9a3d); }
+  #bossFill { background: linear-gradient(90deg, #b44dff, #ff47c8); width: 100%; }
+  .stat { min-width: 110px; }
+  #controls-help {
+    padding: 8px 14px; font-size: 12px; color: #9be7ff; text-align: center;
+    background: #0a1526;
+  }
+  kbd {
+    background:#1a2f4d; border:1px solid #7dfcff; border-radius:4px;
+    padding: 1px 6px; font-family: inherit; color:#fff;
+  }
+  .blink { animation: bl 1s steps(2) infinite; }
+  @keyframes bl { 50% { opacity: .25; } }
+</style>
+</head>
+<body>
+  <h1>HERMES AGENT — DIGITAL SHORELINE</h1>
+  <div id="wrap">
+    <div id="hud">
+      <span class="stat"><span class="lbl">HP</span> <span class="bar"><div id="hpFill"></div></span> <span id="hpText">100</span></span>
+      <span class="stat"><span class="lbl">SCORE</span> <span id="score">0</span></span>
+      <span class="stat"><span class="lbl">TOKENS</span> <span id="tokens">◈ 0</span></span>
+      <span class="stat"><span class="lbl">BOSS</span> <span class="bar"><div id="bossFill"></div></span> <span id="bossText">—</span></span>
+      <span class="stat"><span class="lbl">PROGRESS</span> <span id="progress">0%</span></span>
+    </div>
+    <canvas id="game" width="1000" height="520"></canvas>
+    <div id="controls-help">
+      <kbd>←</kbd><kbd>→</kbd> / <kbd>A</kbd><kbd>D</kbd> move &nbsp;·&nbsp; <kbd>SPACE</kbd> jump &nbsp;·&nbsp;
+      <kbd>J</kbd> / click shoot &nbsp;·&nbsp; <kbd>R</kbd> restart · <kbd>ENTER</kbd> start &nbsp;·&nbsp; <kbd>P</kbd> pause
+    </div>
+  </div>
+
+<script>
+"use strict";
+/* ============================================================
+   HERMES AGENT: DIGITAL SHORELINE
+   A single-file canvas side-scroller.
+   Features: platforming, prompt bolts, 3 enemy types, tokens,
+   checkpoints, parallax beach/server/terminal world, boss fight
+   vs the Glitch Lobster, start/win/game-over screens.
+   ============================================================ */
+
+// ---------- Canvas & HUD ----------
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+const $ = (id) => document.getElementById(id);
+const hpFill = $("hpFill"), hpText = $("hpText"), scoreEl = $("score"),
+      tokensEl = $("tokens"), bossFill = $("bossFill"), bossTextEl = $("bossText"),
+      progressEl = $("progress");
+
+// ---------- World constants ----------
+const WORLD_W = 6400;           // level length in px
+const BOSS_X = 5600;            // boss arena starts here
+const GRAV = 0.6;               // gravity per frame^2
+const MOVE = 4.2;               // run speed
+const JUMP = -13.2;             // jump impulse
+const COLLECT_RADIUS = 24;
+const GAME_OVER_Y = 620;        // falling below world
+
+// ---------- Game state ----------
+let gameState = "start";        // "start" | "play" | "bossWin" | "over" | "win"
+let paused = false;
+let frame = 0;
+let score = 0;
+let tokens = 0;
+let camX = 0;
+let shake = 0;
+let checkpointX = 120;          // respawn point (start pad)
+let checkpointReached = 0;      // how many checkpoints activated
+let bossDefeated = false;
+let winTimer = 0;
+
+// ---------- Player ----------
+const player = {
+  x: 120, y: 340, w: 34, h: 44,
+  vx: 0, vy: 0,
+  onGround: false, face: 1,
+  hp: 100, maxHp: 100,
+  hurtCd: 0,        // invulnerability frames after hit
+  shootCd: 0,
+  walkAnim: 0
+};
+
+// ---------- Entities ----------
+let bullets = [];     // prompt bolts
+let particles = [];   // sparkles / hit puffs
+let enemies = [];     // active enemies
+let tokensArr = [];   // collectibles
+let bubbles = [];     // boss falling glitch bubbles
+let platforms = [];   // {x,y,w,h,type}
+let checkpoints = []; // {x, y, active}
+
+// ---------- Boss ----------
+const boss = {
+  x: BOSS_X + 260, y: 300, w: 150, h: 120,
+  hp: 100, maxHp: 100,
+  vx: 0, vy: 0, dir: -1,
+  t: 0,                 // anim timer
+  atkCd: 0,             // time between bubble attacks
+  spitCd: 0,            // time between side spits
+  glitch: 0,            // glitch burst timer
+  active: false,        // awakened
+  dead: false,
+  hurtCd: 0,
+  jumpTimer: 0
+};
+
+// ============================================================
+// LEVEL CONSTRUCTION
+// ============================================================
+function ground(x, w, y = 470) {
+  return { x, y, w, h: 60, type: "sand" };
+}
+
+function platform(x, y, w) {
+  return { x, y, w, h: 16, type: "server" };
+}
+
+function buildLevel() {
+  platforms = [];
+  enemies = [];
+  tokensArr = [];
+  bullets = [];
+  particles = [];
+  bubbles = [];
+  checkpoints = [];
+
+  // --- Ground segments (with a couple of pits) ---
+  platforms.push(ground(0, 900));            // start beach
+  platforms.push(ground(1040, 1100));        // server dock
+  platforms.push(ground(2280, 900));
+  platforms.push(ground(3320, 1200));
+  platforms.push(ground(4660, 900));         // before boss
+  platforms.push(ground(5560, 900));         // boss arena floor
+
+  // --- Floating server platforms ---
+  const plats = [
+    [560, 380, 140], [760, 300, 120],
+    [1100, 360, 150], [1350, 280, 120], [1520, 360, 140],
+    [1800, 330, 150], [2020, 250, 120],
+    [2380, 350, 140], [2620, 270, 120], [2850, 350, 150],
+    [3150, 360, 140],
+    [3450, 300, 150], [3680, 220, 120], [3920, 300, 150],
+    [4180, 350, 140], [4400, 270, 120],
+    [4800, 360, 150], [5050, 290, 120],
+    [5800, 350, 180], [6100, 280, 180]
+  ];
+  for (const [x, y, w] of plats) platforms.push(platform(x, y, w));
+
+  // --- Tokens (arcs + lines above platforms) ---
+  function tokenLine(x, y, n, dx = 34) {
+    for (let i = 0; i < n; i++) tokensArr.push({ x: x + i * dx, y, r: 12, got: false, bob: Math.random() * 6 });
+  }
+  function tokenArc(x, y, n) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.PI * (i / (n - 1));
+      tokensArr.push({ x: x + i * 30, y: y - Math.sin(a) * 55, r: 12, got: false, bob: i });
+    }
+  }
+  tokenLine(200, 420, 5);
+  tokenArc(540, 390, 6);
+  tokenLine(1150, 330, 4);
+  tokenArc(1500, 370, 6);
+  tokenLine(1850, 300, 4);
+  tokenArc(2400, 360, 6);
+  tokenLine(3500, 270, 5);
+  tokenArc(3900, 340, 6);
+  tokenLine(4850, 330, 4);
+  tokenArc(5850, 360, 7);
+  tokenLine(6150, 250, 4);
+
+  // --- Enemies ---
+  // crawlShell: corrupted shellfish walking back & forth
+  // rogueTerm: stationary terminal that fires bolts
+  // errorBubble: floats sine-wave, drifts toward player slowly
+  function addShell(x, range) { enemies.push({ kind: "shell", x, y: 438, w: 40, h: 32, vx: 0.7, range, home: x, hp: 2, t: Math.random() * 60, dead: false }); }
+  function addTerm(x, y) { enemies.push({ kind: "term", x, y, w: 38, h: 46, hp: 3, cd: 0, dead: false }); }
+  function addBubble(x, y) { enemies.push({ kind: "bubble", x, y, w: 34, h: 34, hp: 1, t: Math.random() * 60, dead: false }); }
+
+  addShell(650, 110); addShell(1500, 130); addShell(2000, 110);
+  addShell(2600, 140); addShell(3100, 120); addShell(3600, 150);
+  addShell(5100, 120);
+  addTerm(1200, 424); addTerm(2450, 424); addTerm(3950, 424); addTerm(5300, 424);
+  addBubble(950, 240); addBubble(1700, 200); addBubble(2850, 190);
+  addBubble(3700, 180); addBubble(4400, 210); addBubble(5450, 220);
+
+  // --- Checkpoints (terminal routers) ---
+  for (const x of [120, 1600, 3100, 4700]) {
+    checkpoints.push({ x, y: 470, active: false });
+  }
+}
+
+// ============================================================
+// INPUT
+// ============================================================
+const keys = {};
+let mouseDown = false;
+
+addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+
+  if (k === " " || k === "arrowup" || k === "arrowdown") e.preventDefault();
+  if (k === "j") tryShoot();
+  if (e.code === "Space") doJump();
+  if (k === "enter" && (gameState === "start" || gameState === "over" || gameState === "win")) startGame();
+  if (k === "r" && (gameState === "over" || gameState === "win" || gameState === "bossWin")) startGame();
+  if (k === "p" && gameState === "play") paused = !paused;
+});
+addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+
+canvas.addEventListener("mousedown", () => {
+  mouseDown = true;
+  if (gameState === "start" || gameState === "over" || gameState === "win") startGame();
+  else tryShoot();
+});
+addEventListener("mouseup", () => { mouseDown = false; });
+
+// Jump only if grounded (checked in update)
+function doJump() {
+  if (gameState !== "play" || paused) return;
+  if (player.onGround) {
+    player.vy = JUMP;
+    player.onGround = false;
+    puff(player.x + player.w / 2, player.y + player.h, 6, "#9be7ff");
+  }
+}
+
+// Shoot a prompt bolt in facing direction
+function tryShoot() {
+  if (gameState !== "play" || paused) return;
+  if (player.shootCd > 0) return;
+  player.shootCd = 14;
+  bullets.push({
+    x: player.x + player.w / 2 + player.face * 22,
+    y: player.y + 16,
+    vx: player.face * 9, vy: -0.4,
+    r: 6, t: 0, enemy: false
+  });
+  puff(player.x + player.w / 2 + player.face * 26, player.y + 16, 3, "#7dfcff");
+  shake = Math.max(shake, 1.2);
+}
+
+// ============================================================
+// HELPERS
+// ============================================================
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x &&
+         a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+function puff(x, y, n, color) {
+  for (let i = 0; i < n; i++) {
+    particles.push({
+      x, y,
+      vx: (Math.random() - 0.5) * 3,
+      vy: (Math.random() - 0.5) * 3,
+      life: 22 + Math.random() * 14,
+      color
+    });
+  }
+}
+
+function hurtPlayer(dmg) {
+  if (player.hurtCd > 0 || gameState !== "play") return;
+  player.hp -= dmg;
+  player.hurtCd = 45;
+  shake = Math.max(shake, 7);
+  puff(player.x + 17, player.y + 22, 10, "#ff5a8a");
+  updateHUD();
+  if (player.hp <= 0) {
+    player.hp = 0;
+    gameState = "over";
+    puff(player.x + 17, player.y + 22, 30, "#ff5a8a");
+  }
+}
+
+function damageEnemy(e, dmg) {
+  e.hp -= dmg;
+  e.flash = 8;
+  puff(e.x + e.w / 2, e.y + e.h / 2, 6, "#ffe066");
+  if (e.hp <= 0 && !e.dead) {
+    e.dead = true;
+    score += 50;
+    puff(e.x + e.w / 2, e.y + e.h / 2, 18, e.kind === "bubble" ? "#ff47c8" : "#7dfcff");
+    shake = Math.max(shake, 3);
+  }
+}
+
+// ============================================================
+// UPDATE
+// ============================================================
+function update() {
+  if (gameState === "bossWin") {
+    winTimer++;
+    updateParticles();
+    return;
+  }
+  if (gameState !== "play" || paused) return;
+
+  frame++;
+  if (player.shootCd > 0) player.shootCd--;
+  if (player.hurtCd > 0) player.hurtCd--;
+  if (mouseDown) tryShoot();
+
+  // --- Horizontal movement ---
+  let dir = 0;
+  if (keys["arrowleft"] || keys["a"]) dir -= 1;
+  if (keys["arrowright"] || keys["d"]) dir += 1;
+  // WASD up = jump too
+  if ((keys["w"] || keys["arrowup"]) && player.onGround) doJump();
+
+  if (dir !== 0) {
+    player.face = dir;
+    player.walkAnim += 0.25;
+  }
+  player.vx = dir * MOVE;
+
+  // --- Gravity ---
+  player.vy += GRAV;
+  if (player.vy > 16) player.vy = 16;
+
+  player.x += player.vx;
+  if (player.x < 0) player.x = 0;
+  if (player.x > WORLD_W - player.w) player.x = WORLD_W - player.w;
+  player.y += player.vy;
+
+  // --- Platform collision (one-way-ish: land from above, pass through from below) ---
+  player.onGround = false;
+  for (const p of platforms) {
+    if (player.x + player.w > p.x && player.x < p.x + p.w) {
+      const prevBottom = player.y + player.h - player.vy;
+      if (player.vy >= 0 && prevBottom <= p.y + 8 && player.y + player.h >= p.y && player.y + player.h <= p.y + 26) {
+        player.y = p.y - player.h;
+        player.vy = 0;
+        player.onGround = true;
+      }
+    }
+  }
+
+  // Fell in a pit
+  if (player.y > GAME_OVER_Y) {
+    player.hp -= 25;
+    updateHUD();
+    if (player.hp <= 0) { player.hp = 0; gameState = "over"; }
+    else {
+      player.x = checkpointX; player.y = 380;
+      player.vx = 0; player.vy = 0;
+      shake = Math.max(shake, 5);
+    }
+  }
+
+  // --- Checkpoints ---
+  for (const c of checkpoints) {
+    if (!c.active && Math.abs(player.x - c.x) < 42 && Math.abs(player.y + player.h - c.y) < 70) {
+      c.active = true;
+      checkpointX = c.x;
+      checkpointReached++;
+      score += 100;
+      puff(c.x, c.y - 40, 16, "#5aff9d");
+    }
+  }
+
+  // --- Tokens ---
+  const pcx = player.x + player.w / 2, pcy = player.y + player.h / 2;
+  for (const t of tokensArr) {
+    if (t.got) continue;
+    const dx = t.x - pcx, dy = t.y - pcy;
+    if (dx * dx + dy * dy < COLLECT_RADIUS * COLLECT_RADIUS) {
+      t.got = true;
+      tokens++;
+      score += 25;
+      updateHUD();
+      puff(t.x, t.y, 6, "#ffe066");
+    }
+  }
+
+  // --- Enemies update ---
+  for (const e of enemies) {
+    if (e.dead) continue;
+    if (e.flash > 0) e.flash--;
+    e.t = (e.t || 0) + 1;
+
+    if (e.kind === "shell") {
+      e.x += e.vx;
+      if (Math.abs(e.x - e.home) > e.range) e.vx *= -1;
+      if (rectsOverlap(player, e)) hurtPlayer(10);
+    } else if (e.kind === "term") {
+      e.cd--;
+      if (e.cd <= 0 && Math.abs(e.x - player.x) < 380) {
+        e.cd = 125;
+        const dirToP = player.x < e.x ? -1 : 1;
+        bullets.push({
+          x: e.x + e.w / 2 + dirToP * 20, y: e.y + 18,
+          vx: dirToP * 3.4, vy: 0.2, r: 5, t: 0, enemy: true
+        });
+      }
+      if (rectsOverlap(player, e)) hurtPlayer(10);
+    } else if (e.kind === "bubble") {
+      // float around home point, slight drift toward player
+      e.x += Math.sin(e.t * 0.02) * 0.8 + (player.x < e.x ? -0.35 : 0.35);
+      e.y += Math.cos(e.t * 0.03) * 0.7;
+      if (rectsOverlap(player, e)) hurtPlayer(12);
+    }
+  }
+  enemies = enemies.filter((e) => !e.dead);
+
+  // --- Bullets update ---
+  for (const b of bullets) {
+    b.t++;
+    b.x += b.vx;
+    b.y += b.vy;
+    b.vy += 0.08;
+
+    if (b.enemy) {
+      if (rectsOverlap({ x: b.x - b.r, y: b.y - b.r, w: b.r * 2, h: b.r * 2 }, player)) {
+        hurtPlayer(8);
+        b.dead = true;
+      }
+      if (b.y > GAME_OVER_Y) b.dead = true;
+    } else {
+      // player bolts vs enemies
+      for (const e of enemies) {
+        if (e.dead) continue;
+        if (b.x > e.x && b.x < e.x + e.w && b.y > e.y && b.y < e.y + e.h) {
+          damageEnemy(e, 1);
+          b.dead = true;
+          break;
+        }
+      }
+      // player bolts vs boss
+      if (!b.dead && boss.active && !boss.dead &&
+          b.x > boss.x && b.x < boss.x + boss.w && b.y > boss.y && b.y < boss.y + boss.h) {
+        boss.hp -= 4;
+        if (boss.hurtCd <= 0) { boss.glitch = 6; boss.hurtCd = 4; }
+        b.dead = true;
+        puff(b.x, b.y, 8, "#ff47c8");
+        updateHUD();
+        if (boss.hp <= 0) killBoss();
+      }
+      if (b.x < 0 || b.x > WORLD_W) b.dead = true;
+    }
+  }
+  bullets = bullets.filter((b) => !b.dead);
+
+  // --- Boss logic ---
+  updateBoss();
+
+  // --- Particles ---
+  updateParticles();
+
+  // --- Camera follows player, clamped to world ---
+  const targetCam = player.x + player.w / 2 - W / 2;
+  camX += (targetCam - camX) * 0.12;
+  if (camX < 0) camX = 0;
+  if (camX > WORLD_W - W) camX = WORLD_W - W;
+  if (shake > 0) shake *= 0.88;
+  if (shake < 0.2) shake = 0;
+
+  // progress = player x / world
+  progressEl.textContent = Math.min(100, Math.round((player.x / WORLD_W) * 100)) + "%";
+}
+
+function updateParticles() {
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy; p.vy += 0.05; p.life--;
+  }
+  particles = particles.filter((p) => p.life > 0);
+}
+
+// ---------- Boss: Glitch Lobster ----------
+function updateBoss() {
+  // Awaken when player enters arena zone
+  if (!boss.active && !boss.dead && player.x > BOSS_X - 60) {
+    boss.active = true;
+    score += 200;
+    shake = Math.max(shake, 8);
+    puff(boss.x + 75, boss.y + 40, 30, "#b44dff");
+    updateHUD();
+  }
+  if (!boss.active || boss.dead) return;
+
+  boss.t++;
+  if (boss.hurtCd > 0) boss.hurtCd--;
+  if (boss.glitch > 0) boss.glitch--;
+
+  const pcx = player.x + player.w / 2;
+  const bcx = boss.x + boss.w / 2;
+  boss.dir = pcx < bcx ? -1 : 1;   // face player
+
+  // Slow chase toward player (keeps distance, lobster scuttle)
+  const dist = pcx - bcx;
+  if (Math.abs(dist) > 240) boss.x += Math.sign(dist) * 1.1;
+  else if (Math.abs(dist) < 120) boss.x -= Math.sign(dist) * 0.8;
+
+  // Clamp to arena
+  if (boss.x < BOSS_X + 20) boss.x = BOSS_X + 20;
+  if (boss.x > WORLD_W - boss.w - 20) boss.x = WORLD_W - boss.w - 20;
+
+  // Hop (simple arc attack) occasionally
+  boss.jumpTimer--;
+  if (boss.jumpTimer <= 0) {
+    boss.jumpTimer = 200 + Math.random() * 120;
+    boss.vy = -9;
+    boss.vx = Math.sign(dist) * 2.2;
+    shake = Math.max(shake, 3);
+  }
+  if (boss.vy !== 0 || boss.y < 350) {
+    boss.vy += GRAV * 0.8;
+    boss.y += boss.vy;
+    if (boss.y >= 350) { boss.y = 350; boss.vy = 0; }
+  } else {
+    boss.y = 350;
+  }
+  boss.x += boss.vx || 0;
+  boss.vx *= 0.92;
+
+  // Falling glitch bubble attack (main boss attack)
+  boss.atkCd--;
+  if (boss.atkCd <= 0) {
+    boss.atkCd = boss.hp < 40 ? 55 : 85;    // enrage faster when hurt
+    for (let i = 0; i < 3; i++) {
+      bubbles.push({
+        x: boss.x + 30 + Math.random() * 90,
+        y: boss.y - 20 + Math.random() * 30,
+        vx: (Math.random() - 0.5) * 2,
+        vy: 1 + Math.random() * 1.5,
+        r: 12 + Math.random() * 6,
+        t: 0
+      });
+    }
+  }
+  // Side spit attack
+  boss.spitCd--;
+  if (boss.spitCd <= 0) {
+    boss.spitCd = 150;
+    bullets.push({
+      x: bcx + boss.dir * 70, y: boss.y + 30,
+      vx: boss.dir * 3.8, vy: 0.6, r: 6, t: 0, enemy: true
+    });
+  }
+
+  // Boss body damages player
+  if (rectsOverlap(player, boss)) hurtPlayer(15);
+
+  // Update falling bubbles
+  for (const b of bubbles) {
+    b.t++;
+    b.x += b.vx + Math.sin(b.t * 0.15) * 1.2;
+    b.y += b.vy;
+    b.vy += 0.06;
+    if (b.y > 480) { b.dead = true; puff(b.x, 470, 5, "#ff47c8"); }
+    if (rectsOverlap({ x: b.x - b.r, y: b.y - b.r, w: b.r * 2, h: b.r * 2 }, player)) {
+      hurtPlayer(12);
+      b.dead = true;
+    }
+  }
+  bubbles = bubbles.filter((b) => !b.dead);
+}
+
+function killBoss() {
+  boss.dead = true;
+  boss.hp = 0;
+  score += 1000;
+  shake = 14;
+  puff(boss.x + 75, boss.y + 60, 60, "#ff47c8");
+  puff(boss.x + 75, boss.y + 60, 40, "#7dfcff");
+  gameState = "bossWin";
+  winTimer = 0;
+  updateHUD();
+}
+
+// ============================================================
+// DRAWING
+// ============================================================
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+
+  drawSky();
+  drawParallax();
+  ctx.save();
+  ctx.translate(-Math.round(camX), 0);
+  drawPlatforms();
+  drawCheckpoints();
+  drawTokens();
+  drawEnemies();
+  drawBoss();
+  drawPlayer();
+  drawBullets();
+  drawBubbles();
+  drawParticles();
+  ctx.restore();
+
+  // vignette
+  const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.4, W / 2, H / 2, H * 0.95);
+  g.addColorStop(0, "rgba(0,0,0,0)");
+  g.addColorStop(1, "rgba(0,0,20,0.35)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.restore();
+
+  // --- Overlays for game states ---
+  if (gameState === "start") drawStart();
+  else if (gameState === "over") drawOver();
+  else if (gameState === "bossWin") drawBossWin();
+  else if (gameState === "win") drawWin();
+
+  if (gameState === "play" && paused) {
+    ctx.fillStyle = "rgba(4,10,25,0.6)";
+    ctx.fillRect(0, 0, W, H);
+    centerText("PAUSED", H / 2 - 10, 42, "#7dfcff");
+    centerText("Press P to resume", H / 2 + 24, 18, "#d9f4ff");
+  }
+}
+
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0d2b52");
+  g.addColorStop(0.55, "#14507a");
+  g.addColorStop(0.8, "#1f8a9e");
+  g.addColorStop(1, "#1d5f72");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Sun / glow orb
+  const sx = W * 0.78 - camX * 0.03 % 200;
+  const sg = ctx.createRadialGradient(sx, 90, 10, sx, 90, 120);
+  sg.addColorStop(0, "rgba(255,240,170,0.9)");
+  sg.addColorStop(0.3, "rgba(255,180,90,0.35)");
+  sg.addColorStop(1, "rgba(255,180,90,0)");
+  ctx.fillStyle = sg;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = "#fff3b0";
+  ctx.beginPath(); ctx.arc(sx, 90, 26, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawParallax() {
+  // Far layer: server towers + palm silhouettes
+  ctx.save();
+  ctx.translate(-camX * 0.2 % 900, 0);
+  for (let i = 0; i < 9; i++) {
+    const x = i * 900 + 100;
+    ctx.fillStyle = "rgba(18,60,110,0.55)";
+    ctx.fillRect(x, 220, 130, 250);
+    ctx.fillStyle = "rgba(120,240,255,0.5)";
+    for (let w = 0; w < 4; w++)
+      for (let h = 0; h < 6; h++)
+        if ((i + w * 7 + h * 3) % 3 === 0) ctx.fillRect(x + 14 + w * 28, 240 + h * 22, 10, 7);
+    // blinking beacon
+    if (frame % 60 < 30) {
+      ctx.fillStyle = "#ff5a8a";
+      ctx.fillRect(x + 60, 206, 8, 8);
+    }
+  }
+  ctx.restore();
+
+  // Mid layer: terminal palm trees
+  ctx.save();
+  ctx.translate(-camX * 0.45 % 500, 0);
+  for (let i = 0; i < 14; i++) {
+    const x = i * 500 + 200;
+    ctx.strokeStyle = "rgba(10,40,70,0.8)";
+    ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(x, 470); ctx.quadraticCurveTo(x + 10, 380, x + 30, 320); ctx.stroke();
+    ctx.fillStyle = "rgba(14,80,120,0.75)";
+    ctx.beginPath();
+    ctx.ellipse(x + 30, 320, 52, 14, -0.4, 0, Math.PI * 2);
+    ctx.ellipse(x + 34, 318, 52, 14, 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    // terminal screen hanging like fruit
+    ctx.fillStyle = "#0fd3ff";
+    ctx.fillRect(x + 22, 330, 20, 13);
+  }
+  ctx.restore();
+
+  // Near layer: floating data motes
+  ctx.fillStyle = "rgba(160,240,255,0.5)";
+  for (let i = 0; i < 28; i++) {
+    const x = (i * 317 + 50 - camX * 0.7) % (W + 60) - 30;
+    const y = 60 + (i * 89) % 300 + Math.sin(frame * 0.03 + i) * 10;
+    ctx.fillRect(x, y, 4, 4);
+  }
+}
+
+function drawPlatforms() {
+  for (const p of platforms) {
+    if (p.type === "sand") {
+      // beach sand with server-circuit stripes
+      ctx.fillStyle = "#d9b26a";
+      ctx.fillRect(p.x, p.y, p.w, p.h);
+      ctx.fillStyle = "#b9904a";
+      ctx.fillRect(p.x, p.y, p.w, 10);
+      ctx.fillStyle = "rgba(0,180,220,0.35)";
+      for (let x = p.x + 20; x < p.x + p.w; x += 90) ctx.fillRect(x, p.y + 22, 40, 4);
+    } else {
+      // server platform: dark metal + glowing strip
+      ctx.fillStyle = "#20344f";
+      ctx.fillRect(p.x, p.y, p.w, p.h);
+      ctx.fillStyle = "#7dfcff";
+      ctx.fillRect(p.x, p.y, p.w, 3);
+      ctx.fillStyle = "#3b5b84";
+      ctx.fillRect(p.x, p.y + 3, p.w, 4);
+      ctx.strokeStyle = "rgba(125,252,255,0.25)";
+      ctx.strokeRect(p.x + 0.5, p.y + 0.5, p.w - 1, p.h - 1);
+    }
+  }
+}
+
+function drawCheckpoints() {
+  for (const c of checkpoints) {
+    // router pole
+    ctx.fillStyle = "#2a3f5f";
+    ctx.fillRect(c.x - 3, c.y - 56, 6, 56);
+    // blinking light orb
+    const col = c.active ? "#5aff9d" : (frame % 40 < 20 ? "#ffde59" : "#a8842a");
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(c.x, c.y - 62, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.beginPath(); ctx.arc(c.x - 2, c.y - 64, 3, 0, Math.PI * 2); ctx.fill();
+    if (c.active) {
+      ctx.strokeStyle = "#5aff9d";
+      ctx.beginPath(); ctx.arc(c.x, c.y - 62, 13 + Math.sin(frame * 0.1) * 2, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = "#5aff9d";
+      ctx.font = "11px monospace"; ctx.textAlign = "center";
+      ctx.fillText("SAFE", c.x, c.y - 80);
+    }
+  }
+}
+
+function drawTokens() {
+  for (const t of tokensArr) {
+    if (t.got) continue;
+    const bob = Math.sin(frame * 0.08 + t.bob) * 4;
+    ctx.save();
+    ctx.translate(t.x, t.y + bob);
+    ctx.rotate(frame * 0.04);
+    ctx.fillStyle = "#ffe066";
+    ctx.strokeStyle = "#ff9a3d";
+    ctx.lineWidth = 2;
+    // diamond token
+    ctx.beginPath();
+    ctx.moveTo(0, -11); ctx.lineTo(8, 0); ctx.lineTo(0, 11); ctx.lineTo(-8, 0);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#fff6bf";
+    ctx.fillRect(-2, -5, 4, 10);
+    ctx.restore();
+  }
+}
+
+function drawEnemies() {
+  for (const e of enemies) {
+    if (e.dead) continue;
+    const flash = e.flash > 0;
+    ctx.save();
+    ctx.translate(e.x + e.w / 2, e.y + e.h / 2);
+
+    if (e.kind === "shell") {
+      // corrupted shellfish: spiky shell + claws
+      const wob = Math.sin(e.t * 0.15) * 2;
+      ctx.fillStyle = flash ? "#fff" : "#ff7a59";
+      ctx.beginPath(); ctx.ellipse(0, 4, 20, 13, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = flash ? "#fff" : "#c94f6d";
+      for (let i = -2; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(i * 8 - 4, -4); ctx.lineTo(i * 8, -15); ctx.lineTo(i * 8 + 4, -4);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.fillStyle = "#222";
+      ctx.fillRect(-13 + wob, 10, 8, 5); ctx.fillRect(6 - wob, 10, 8, 5);
+      // angry eyes on stalks
+      ctx.strokeStyle = "#222"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(-6, -2); ctx.lineTo(-8, -12); ctx.moveTo(6, -2); ctx.lineTo(8, -12); ctx.stroke();
+      ctx.fillStyle = "#ff0";
+      ctx.beginPath(); ctx.arc(-8, -13, 3, 0, Math.PI * 2); ctx.arc(8, -13, 3, 0, Math.PI * 2); ctx.fill();
+    } else if (e.kind === "term") {
+      // rogue terminal: screen face
+      ctx.fillStyle = flash ? "#fff" : "#1a2f4d";
+      ctx.fillRect(-19, -23, 38, 46);
+      ctx.strokeStyle = "#7dfcff"; ctx.lineWidth = 2; ctx.strokeRect(-19, -23, 38, 46);
+      ctx.fillStyle = flash ? "#000" : "#0b2038";
+      ctx.fillRect(-15, -17, 30, 22);
+      ctx.fillStyle = flash ? "#fff" : "#ff5a5a";
+      ctx.font = "bold 13px monospace"; ctx.textAlign = "center";
+      ctx.fillText("ERR", 0, -2);
+      ctx.fillStyle = "#89f";
+      for (let i = 0; i < 3; i++) ctx.fillRect(-13, 8 + i * 5, (i * 7 + 10) % 26, 3);
+      // legs
+      ctx.fillStyle = "#1a2f4d";
+      ctx.fillRect(-14, 23, 8, 7); ctx.fillRect(6, 23, 8, 7);
+    } else {
+      // error bubble: wobbly translucent sphere with warning
+      ctx.fillStyle = flash ? "rgba(255,255,255,0.9)" : "rgba(255,71,200,0.35)";
+      ctx.strokeStyle = "#ff47c8"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(0, 0, 15 + Math.sin(e.t * 0.1) * 1.5, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#ff47c8";
+      ctx.font = "bold 16px monospace"; ctx.textAlign = "center";
+      ctx.fillText("!", 0, 6);
+      ctx.fillStyle = "rgba(255,255,255,0.8)";
+      ctx.beginPath(); ctx.arc(-5, -6, 4, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+// ---------- Hermes Agent (player) ----------
+function drawPlayer() {
+  // invulnerability blink
+  if (player.hurtCd > 0 && frame % 6 < 3) return;
+
+  ctx.save();
+  const cx = player.x + player.w / 2;
+  const cy = player.y + player.h / 2;
+  ctx.translate(cx, cy);
+  ctx.scale(player.face, 1);
+
+  // cape (flutters)
+  const fl = Math.sin(frame * 0.3) * 3;
+  ctx.fillStyle = "#ff47c8";
+  ctx.beginPath();
+  ctx.moveTo(-4, -14);
+  ctx.quadraticCurveTo(-20, -4 + fl, -16, 16 + fl);
+  ctx.quadraticCurveTo(-8, 10, -3, 6);
+  ctx.closePath(); ctx.fill();
+
+  // body / hood
+  ctx.fillStyle = "#2ee6a8";
+  ctx.beginPath();
+  ctx.moveTo(0, -20);
+  ctx.quadraticCurveTo(14, -18, 13, 0);
+  ctx.quadraticCurveTo(13, 16, 6, 18);
+  ctx.lineTo(-6, 18);
+  ctx.quadraticCurveTo(-13, 16, -13, 0);
+  ctx.quadraticCurveTo(-14, -18, 0, -20);
+  ctx.fill();
+  // hood shade
+  ctx.fillStyle = "#1fc48a";
+  ctx.fillRect(-13, -2, 26, 4);
+
+  // face shadow + glowing eyes
+  ctx.fillStyle = "#0b1e33";
+  ctx.beginPath(); ctx.ellipse(3, -10, 9, 7, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#7dfcff";
+  const blink = frame % 180 < 8 ? 0.3 : 1;
+  ctx.fillRect(0, -12, 3.5, 4 * blink);
+  ctx.fillRect(6.5, -12, 3.5, 4 * blink);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(1, -12, 1, 1.5 * blink); ctx.fillRect(7.5, -12, 1, 1.5 * blink);
+
+  // legs (walk cycle)
+  const lp = Math.sin(player.walkAnim) * 6 * (player.vx !== 0 ? 1 : 0);
+  ctx.fillStyle = "#12324e";
+  ctx.fillRect(-7 + lp, 16, 6, 7);
+  ctx.fillRect(2 - lp, 16, 6, 7);
+  // boots
+  ctx.fillStyle = "#ffe066";
+  ctx.fillRect(-8 + lp, 21, 8, 3);
+  ctx.fillRect(1 - lp, 21, 8, 3);
+
+  // little Hermes winged helmet tab
+  ctx.fillStyle = "#ffe066";
+  ctx.beginPath();
+  ctx.moveTo(-2, -19); ctx.lineTo(6 + Math.sin(frame * 0.2) * 2, -24); ctx.lineTo(10, -18);
+  ctx.closePath(); ctx.fill();
+
+  ctx.restore();
+
+  // aim guide (tiny)
+  ctx.fillStyle = "rgba(125,252,255,0.6)";
+  ctx.fillRect(cx + player.face * 18, cy - 8, 5, 3);
+}
+
+function drawBoss() {
+  if (!boss.active || boss.dead) return;
+  ctx.save();
+  const glitchShift = boss.glitch > 0 || (boss.t % 90 < 6);
+  const gx = glitchShift ? (Math.random() - 0.5) * 8 : 0;
+  ctx.translate(boss.x + boss.w / 2 + gx, boss.y + boss.h / 2);
+
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,0.3)";
+  ctx.beginPath(); ctx.ellipse(0, 62, 70, 12, 0, 0, Math.PI * 2); ctx.fill();
+
+  const breathe = Math.sin(boss.t * 0.06) * 4;
+  const c1 = boss.glitch > 0 ? "#fff" : "#e13d5c";   // shell
+  const c2 = boss.glitch > 0 ? "#fff" : "#ff7a59";   // fleshy parts
+  const c3 = boss.glitch > 0 ? "#fff" : "#9b30ff";   // armour
+
+  // --- Tail fan ---
+  ctx.fillStyle = c2;
+  ctx.beginPath();
+  ctx.moveTo(-50, 30);
+  for (let i = 0; i < 5; i++) {
+    const a = Math.PI + i * 0.35;
+    ctx.lineTo(-50 + Math.cos(a) * 34, 30 + Math.sin(a) * 22);
+  }
+  ctx.closePath(); ctx.fill();
+
+  // --- Legs ---
+  ctx.fillStyle = "#b62c46";
+  for (let i = 0; i < 4; i++) {
+    const lx = -45 + i * 28;
+    const step = Math.sin(boss.t * 0.2 + i) * 5;
+    ctx.fillRect(lx + step, 38, 10, 22);
+  }
+
+  // --- Body (segmented lobster) ---
+  ctx.fillStyle = c1;
+  ctx.beginPath(); ctx.ellipse(-10, breathe * 0.4, 55, 34, 0, 0, Math.PI * 2); ctx.fill();
+  // shell armour plates
+  ctx.fillStyle = c3;
+  for (let i = 0; i < 4; i++) {
+    ctx.beginPath();
+    ctx.ellipse(-38 + i * 20, breathe * 0.4 - 8, 10, 20, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // --- Head + face ---
+  ctx.fillStyle = c2;
+  ctx.beginPath(); ctx.ellipse(45, breathe * 0.4 - 4, 26, 20, 0, 0, Math.PI * 2); ctx.fill();
+  // antennae
+  ctx.strokeStyle = c2; ctx.lineWidth = 3;
+  const ant = Math.sin(boss.t * 0.1) * 8;
+  ctx.beginPath();
+  ctx.moveTo(58, breathe * 0.4 - 18); ctx.quadraticCurveTo(84, -40, 96, -30 + ant);
+  ctx.moveTo(56, breathe * 0.4 - 18); ctx.quadraticCurveTo(80, -46, 88, -44 - ant);
+  ctx.stroke();
+  ctx.fillStyle = "#ff0";
+  ctx.beginPath(); ctx.arc(96, -30 + ant, 4, 0, Math.PI * 2); ctx.arc(88, -44 - ant, 4, 0, Math.PI * 2); ctx.fill();
+
+  // glowing mismatched eyes
+  ctx.fillStyle = "#0b1e33";
+  ctx.beginPath(); ctx.arc(52, breathe * 0.4 - 10, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ff3b6b";
+  ctx.beginPath(); ctx.arc(52, breathe * 0.4 - 10, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#0b1e33";
+  ctx.beginPath(); ctx.arc(64, breathe * 0.4 - 8, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#7dfcff";
+  ctx.beginPath(); ctx.arc(64, breathe * 0.4 - 8, 2.2, 0, Math.PI * 2); ctx.fill();
+  // jagged mouth (cartoon)
+  ctx.strokeStyle = "#5b1520"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(44, breathe * 0.4 + 4);
+  for (let i = 0; i < 5; i++) ctx.lineTo(44 + i * 5, breathe * 0.4 + 4 + (i % 2 ? -3 : 3));
+  ctx.stroke();
+
+  // --- Mismatched claws ---
+  // Big crusher claw (left, huge)
+  ctx.save();
+  ctx.translate(70, breathe * 0.4 + 18);
+  const snap = Math.abs(Math.sin(boss.t * 0.08)) * 12;
+  ctx.fillStyle = c2;
+  ctx.beginPath(); ctx.ellipse(18, 0, 24, 16, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffe0c2";
+  ctx.beginPath();   // top pincer
+  ctx.moveTo(36, -4); ctx.lineTo(58, -8 - snap); ctx.lineTo(56, 0); ctx.lineTo(38, 2);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath();   // bottom pincer
+  ctx.moveTo(36, 4); ctx.lineTo(58, 6 + snap * 0.4); ctx.lineTo(56, 0); ctx.lineTo(38, 0);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+
+  // Small electric claw (right, tiny + sparks)
+  ctx.save();
+  ctx.translate(66, breathe * 0.4 + 34);
+  ctx.fillStyle = c2;
+  ctx.beginPath(); ctx.ellipse(12, 0, 13, 9, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#7dfcff"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(20, 0); ctx.lineTo(30, -6); ctx.moveTo(20, 2); ctx.lineTo(30, 6); ctx.stroke();
+  if (boss.t % 20 < 4) {
+    ctx.fillStyle = "#7dfcff";
+    ctx.beginPath(); ctx.arc(30, -6, 3, 0, Math.PI * 2); ctx.arc(30, 6, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+
+  // Glitch pixels
+  if (glitchShift) {
+    for (let i = 0; i < 8; i++) {
+      ctx.fillStyle = ["#7dfcff", "#ff47c8", "#ffe066"][i % 3];
+      ctx.fillRect((Math.random() - 0.5) * 140, (Math.random() - 0.5) * 90, 6, 6);
+    }
+  }
+
+  ctx.restore();
+
+  // Boss name tag
+  if (boss.active) {
+    ctx.fillStyle = "rgba(10,10,30,0.7)";
+    ctx.fillText("⚠ GLITCH LOBSTER ⚠", boss.x + boss.w / 2, boss.y - 46);
+  }
+}
+
+function drawBullets() {
+  for (const b of bullets) {
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    const col = b.enemy ? "#ff5a5a" : "#7dfcff";
+    ctx.fillStyle = col;
+    ctx.shadowColor = col; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.arc(0, 0, b.r + Math.sin(b.t * 0.4) * 1.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath(); ctx.arc(0, 0, b.r * 0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawBubbles() {
+  for (const b of bubbles) {
+    ctx.save();
+    ctx.translate(b.x + Math.sin(b.t * 0.15) * 3, b.y);
+    ctx.fillStyle = "rgba(255,71,200,0.4)";
+    ctx.strokeStyle = "#ff47c8"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, b.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#ff47c8";
+    ctx.font = "bold 14px monospace"; ctx.textAlign = "center";
+    ctx.fillText("!", 0, 5);
+    ctx.restore();
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / 30);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ---------- Screens ----------
+function centerText(txt, y, size, color) {
+  ctx.font = `bold ${size}px "Courier New", monospace`;
+  ctx.textAlign = "center";
+  ctx.fillStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 10;
+  ctx.fillText(txt, W / 2, y);
+  ctx.shadowBlur = 0;
+}
+
+function panel(x, y, w, h) {
+  ctx.fillStyle = "rgba(6,14,30,0.82)";
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = "#7dfcff"; ctx.lineWidth = 2;
+  ctx.strokeRect(x, y, w, h);
+}
+
+function drawStart() {
+  ctx.fillStyle = "rgba(4,10,25,0.55)";
+  ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 320, 90, 640, 340);
+  centerText("HERMES AGENT", 150, 44, "#7dfcff");
+  centerText("~ DIGITAL SHORELINE ~", 186, 22, "#ff8ce8");
+  ctx.font = '15px "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#d9f4ff";
+  ctx.fillText("Guide the tiny hooded terminal explorer across the", W / 2, 230);
+  ctx.fillText("chaotic digital shoreline and bonk the", W / 2, 252);
+  ctx.fillText("GLITCH LOBSTER back into reboot mode!", W / 2, 274);
+  ctx.fillStyle = "#9be7ff";
+  ctx.fillText("Collect ◈ tokens · Touch routers to set checkpoints", W / 2, 312);
+  ctx.fillText("Beware: corrupted shellfish, rogue terminals & error bubbles", W / 2, 334);
+  ctx.fillStyle = "#ffe066";
+  ctx.fillText("SHOOT 3-4 BOLTS AT THE BOSS — BRAVE AGENT!", W / 2, 366);
+  if (frame % 70 < 40) centerText("PRESS ENTER OR CLICK TO START", 402, 20, "#5aff9d");
+}
+
+function drawOver() {
+  ctx.fillStyle = "rgba(20,4,14,0.6)";
+  ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 280, 130, 560, 260);
+  centerText("GAME OVER", 200, 46, "#ff5a8a");
+  ctx.fillStyle = "#d9f4ff";
+  ctx.font = '17px "Courier New", monospace';
+  ctx.fillText("The agent has logged out...", W / 2, 246);
+  ctx.fillText(`Final score: ${score}   Tokens: ${tokens}`, W / 2, 284);
+  if (frame % 70 < 40) centerText("PRESS R TO RETRY", 340, 20, "#ffe066");
+}
+
+function drawBossWin() {
+  // flash celebration behind panel
+  const hue = (frame * 3) % 360;
+  ctx.fillStyle = `hsla(${hue},80%,60%,0.18)`;
+  ctx.fillRect(0, 0, W, H);
+  // boss defeat sparkles already in particles; keep panel
+  panel(W / 2 - 300, 130, 600, 260);
+  centerText("LOBSTER DEFEATED!", 195, 42, "#5aff9d");
+  ctx.fillStyle = "#d9f4ff";
+  ctx.font = '17px "Courier New", monospace';
+  ctx.fillText("The shoreline is rebooted. The agent wins!", W / 2, 240);
+  ctx.fillText(`Score: ${score}   Tokens: ${tokens}`, W / 2, 272);
+  if (winTimer % 70 < 40) centerText("FINISHING UP...", 332, 18, "#7dfcff");
+  if (winTimer > 130) { gameState = "win"; }
+}
+
+function drawWin() {
+  ctx.fillStyle = "rgba(4,26,18,0.55)";
+  ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 280, 130, 560, 260);
+  centerText("YOU WIN!", 200, 48, "#ffe066");
+  ctx.fillStyle = "#d9f4ff";
+  ctx.font = '17px "Courier New", monospace';
+  ctx.fillText("Hermes Agent reached the terminal horizon.", W / 2, 246);
+  ctx.fillText(`Final score: ${score}   Tokens: ${tokens}   Checkpoints: ${checkpointReached}`, W / 2, 284);
+  if (frame % 70 < 40) centerText("PRESS R TO PLAY AGAIN", 340, 20, "#5aff9d");
+}
+
+// ============================================================
+// HUD / GAME FLOW
+// ============================================================
+function updateHUD() {
+  hpText.textContent = Math.max(0, Math.round(player.hp));
+  hpFill.style.width = Math.max(0, (player.hp / player.maxHp) * 100) + "%";
+  scoreEl.textContent = score;
+  tokensEl.textContent = "◈ " + tokens;
+  if (boss.active && !boss.dead) {
+    bossFill.style.width = Math.max(0, (boss.hp / boss.maxHp) * 100) + "%";
+    bossTextEl.textContent = Math.max(0, Math.round(boss.hp)) + "%";
+  } else if (boss.dead) {
+    bossFill.style.width = "0%";
+    bossTextEl.textContent = "0%";
+  } else {
+    bossFill.style.width = "100%";
+    bossTextEl.textContent = "—";
+  }
+}
+
+function startGame() {
+  score = 0; tokens = 0; camX = 0; shake = 0;
+  checkpointX = 120; checkpointReached = 0;
+  bossDefeated = false; winTimer = 0;
+  paused = false;
+  player.x = 120; player.y = 380; player.vx = 0; player.vy = 0;
+  player.hp = player.maxHp; player.hurtCd = 0; player.shootCd = 0; player.face = 1;
+  Object.assign(boss, {
+    x: BOSS_X + 260, y: 350, hp: 100, vx: 0, vy: 0, dir: -1, t: 0,
+    atkCd: 60, spitCd: 100, glitch: 0, active: false, dead: false, hurtCd: 0, jumpTimer: 150
+  });
+  buildLevel();
+  gameState = "play";
+  updateHUD();
+  progressEl.textContent = "0%";
+}
+
+// ============================================================
+// MAIN LOOP
+// ============================================================
+let last = 0;
+function loop(ts) {
+  requestAnimationFrame(loop);
+  // fixed-ish timestep using delta clamp (game logic is frame-based)
+  const dt = Math.min(33, ts - last);
+  last = ts;
+  if (dt < 0) return;
+  if (gameState === "play" || gameState === "bossWin") update();
+  else frame++;   // keep menu animations running
+  draw();
+}
+
+buildLevel();
+updateHUD();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
